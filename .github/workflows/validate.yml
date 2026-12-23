@@ -1,7 +1,7 @@
 name: Validate
 
 # A syntax error here would break every venture that references this repo —
-# so this repo lints itself harder than a typical venture would need to.
+# so this repo lints, scans, and unit-tests itself harder than a typical venture.
 
 on:
   push:
@@ -12,28 +12,70 @@ permissions:
   contents: read
 
 jobs:
-  actionlint:
-    name: actionlint + shellcheck
+  lint-workflows:
+    uses: ./.github/workflows/ci-lint-workflows.yml
+
+  secret-scan:
+    uses: ./.github/workflows/secret-scan.yml
+
+  enforce-sha-pinning:
+    name: Enforce SHA-pinned actions
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install shellcheck
-        run: sudo apt-get install -y --no-install-recommends shellcheck
-
-      - name: Install actionlint v1.7.4
+      - name: "Verify all external uses: references are pinned to 40-char SHAs"
         run: |
           set -euo pipefail
-          ACTIONLINT_SHA256="fc0a6886bbb9a23a39eeec4b176193cadb54ddbe77cdbb19b637933919545395"
-          curl -fsSL \
-            "https://github.com/rhysd/actionlint/releases/download/v1.7.4/actionlint_1.7.4_linux_amd64.tar.gz" \
-            -o /tmp/actionlint.tar.gz
-          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
-          sudo mv /tmp/actionlint /usr/local/bin/actionlint
-          actionlint --version
+          python3 - <<'PY'
+          import glob, re, sys
 
-      - name: "Run actionlint (includes shellcheck on all run: blocks)"
-        run: actionlint -verbose
+          pin_re = re.compile(r'@[0-9a-f]{40}(\s|$)')
+          uses_re = re.compile(r'^\s*(?:-\s*)?uses:\s*(.+?)\s*$')
+          violations = []
+
+          for path in sorted(glob.glob(".github/workflows/*.yml")):
+              with open(path, "r", encoding="utf-8") as f:
+                  for lineno, line in enumerate(f, 1):
+                      stripped = line.lstrip()
+                      if stripped.startswith("#"):
+                          continue
+                      m = uses_re.match(line)
+                      if not m:
+                          continue
+                      ref = m.group(1).strip()
+                      # Remove inline comment when not quoted
+                      if ref.startswith(('"', "'")):
+                          q = ref[0]
+                          end = ref.find(q, 1)
+                          ref_val = ref[1:end] if end > 0 else ref
+                      else:
+                          ref_val = ref.split("#", 1)[0].strip()
+                      # Local same-repo reusable workflow calls are exempt
+                      if ref_val.startswith("./"):
+                          continue
+                      if not pin_re.search(ref_val):
+                          violations.append(f"{path}:{lineno}: {ref_val}")
+
+          if violations:
+              print("::error::Found unpinned external action references (must use 40-char commit SHA):")
+              for v in violations:
+                  print(f"  - {v}")
+              sys.exit(1)
+          print("All external uses: references are pinned to 40-char commit SHAs.")
+          PY
+
+  unit-tests:
+    name: Workflow script unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run audit-allowlist unit tests
+        run: bash tests/test-ci-checks-audit.sh

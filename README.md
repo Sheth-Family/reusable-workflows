@@ -143,6 +143,15 @@ constraint, not a general pattern.
   workflow (2026-09-01) — simpli had grown real capability (a 220-test
   pre-deploy gate, build-time `NEXT_PUBLIC_*` secrets, Datadog/Cloudflare/log-audit
   steps, Mission Control) that a naive migration would have silently dropped.
+- `render-deploy.yml` — investor-demo deploy verification for Render. Waits for
+  Render's `autoDeploy` on `demo` to reach a terminal state for the exact commit,
+  runs a post-deploy smoke test, triggers a rollback to the prior `live` deploy
+  on failure, and emits/uploads Mission Control smoke evidence.
+- `validate.yml` — repo self-validation triggered on PRs and pushes to `main`.
+  Reuses `ci-lint-workflows.yml` (`actionlint` + `shellcheck`) and
+  `secret-scan.yml` (`gitleaks` with `.gitleaks.toml`), enforces 40-character
+  commit SHA pinning for every external `uses:` reference, and runs unit tests
+  under `tests/` against embedded workflow scripts.
 
 ## The Supabase migration step, specifically
 
