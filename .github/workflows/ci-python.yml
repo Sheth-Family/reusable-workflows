@@ -1,0 +1,219 @@
+name: CI — Python Lint, Tests, Audit (reusable)
+
+# Reusable quality gate for Python services (e.g. FastAPI backends like mission-control):
+#   ruff      — linting
+#   pytest    — unit/integration tests
+#   pip-audit — dependency vulnerability audit against requirements.txt
+#
+# All enabled checks block merge when failing (no continue-on-error).
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        description: "Python version to set up (e.g. '3.12')."
+        required: false
+        type: string
+        default: "3.12"
+      working-directory:
+        description: "Relative directory containing the Python service (default '.')."
+        required: false
+        type: string
+        default: "."
+      requirements-file:
+        description: "Relative path (inside working-directory) to requirements.txt. Empty skips requirements install and falls back to env audit."
+        required: false
+        type: string
+        default: "requirements.txt"
+      run-ruff:
+        description: "Run ruff check (default true)."
+        required: false
+        type: boolean
+        default: true
+      run-pytest:
+        description: "Run pytest (default true)."
+        required: false
+        type: boolean
+        default: true
+      run-pip-audit:
+        description: "Run pip-audit (default true)."
+        required: false
+        type: boolean
+        default: true
+      pip-audit-ignore:
+        description: "Comma-separated vulnerability IDs to ignore in pip-audit (e.g. 'PYSEC-2024-123,GHSA-xxxx-xxxx-xxxx')."
+        required: false
+        type: string
+        default: ""
+      test-env:
+        description: "Comma-separated non-secret KEY=value env vars passed strictly to the pytest process (e.g. 'MC_ENV=test')."
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  python-quality:
+    name: Python Lint + Test + Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Validate inputs
+        env:
+          WORK_DIR: ${{ inputs.working-directory }}
+          REQ_FILE: ${{ inputs.requirements-file }}
+          IGNORE_IDS: ${{ inputs.pip-audit-ignore }}
+          TEST_ENV: ${{ inputs.test-env }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+
+          def is_safe_rel_path(val, allow_empty=False, allow_dot=False):
+              if val == "":
+                  return allow_empty
+              if val == ".":
+                  return allow_dot
+              if val.startswith("/") or "\\" in val or "\x00" in val:
+                  return False
+              parts = val.split("/")
+              if any(p in ("", "..") for p in parts):
+                  return False
+              return re.fullmatch(r"[A-Za-z0-9._/-]+", val) is not None
+
+          work_dir = os.environ["WORK_DIR"]
+          req_file = os.environ["REQ_FILE"]
+          ignore_ids = os.environ["IGNORE_IDS"]
+          test_env = os.environ["TEST_ENV"]
+
+          if not is_safe_rel_path(work_dir, allow_empty=False, allow_dot=True):
+              print(f"::error::Invalid working-directory '{work_dir}' — expected a safe relative path.")
+              sys.exit(1)
+          if not is_safe_rel_path(req_file, allow_empty=True, allow_dot=False):
+              print(f"::error::Invalid requirements-file '{req_file}' — expected a safe relative path.")
+              sys.exit(1)
+          if ignore_ids.strip():
+              for raw in ignore_ids.split(","):
+                  entry = raw.strip()
+                  if not entry:
+                      continue
+                  if not re.fullmatch(r"[A-Za-z0-9._-]+", entry):
+                      print(f"::error::Invalid pip-audit-ignore ID '{entry}'.")
+                      sys.exit(1)
+          if test_env.strip():
+              for raw in test_env.split(","):
+                  entry = raw.strip()
+                  if not entry:
+                      continue
+                  if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", entry):
+                      print(f"::error::Invalid test-env entry '{entry}' — expected KEY=value.")
+                      sys.exit(1)
+          print("Inputs validated.")
+          PY
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python (with pip cache)
+        if: inputs.requirements-file != ''
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+          cache-dependency-path: ${{ inputs.working-directory == '.' && inputs.requirements-file || format('{0}/{1}', inputs.working-directory, inputs.requirements-file) }}
+
+      - name: Set up Python
+        if: inputs.requirements-file == ''
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install dependencies and QA tools
+        env:
+          WORK_DIR: ${{ inputs.working-directory }}
+          REQ_FILE: ${{ inputs.requirements-file }}
+          RUN_RUFF: ${{ inputs.run-ruff }}
+          RUN_PYTEST: ${{ inputs.run-pytest }}
+          RUN_PIP_AUDIT: ${{ inputs.run-pip-audit }}
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          python -m pip install --upgrade pip
+          if [ -n "$REQ_FILE" ]; then
+            if [ ! -f "$REQ_FILE" ]; then
+              echo "::error::requirements-file '$REQ_FILE' not found in '$WORK_DIR'."
+              exit 1
+            fi
+            python -m pip install -r "$REQ_FILE"
+          fi
+          TOOLS=()
+          [ "$RUN_RUFF" = "true" ] && TOOLS+=(ruff)
+          [ "$RUN_PYTEST" = "true" ] && TOOLS+=(pytest)
+          [ "$RUN_PIP_AUDIT" = "true" ] && TOOLS+=(pip-audit)
+          if [ "${#TOOLS[@]}" -gt 0 ]; then
+            python -m pip install "${TOOLS[@]}"
+          fi
+
+      - name: Lint (ruff)
+        if: inputs.run-ruff
+        env:
+          WORK_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          ruff check .
+
+      - name: Run tests (pytest)
+        if: inputs.run-pytest
+        env:
+          WORK_DIR: ${{ inputs.working-directory }}
+          TEST_ENV: ${{ inputs.test-env }}
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          python3 - <<'PY'
+          import os, subprocess, sys
+
+          env = os.environ.copy()
+          raw_env = os.environ.get("TEST_ENV", "")
+          if raw_env.strip():
+              for item in raw_env.split(","):
+                  entry = item.strip()
+                  if not entry:
+                      continue
+                  key, val = entry.split("=", 1)
+                  env[key] = val
+
+          res = subprocess.run([sys.executable, "-m", "pytest", "-v"], env=env)
+          if res.returncode == 5:
+              print("::warning::No pytest tests collected.")
+              sys.exit(0)
+          sys.exit(res.returncode)
+          PY
+
+      - name: Dependency audit (pip-audit)
+        if: inputs.run-pip-audit
+        env:
+          WORK_DIR: ${{ inputs.working-directory }}
+          REQ_FILE: ${{ inputs.requirements-file }}
+          IGNORE_IDS: ${{ inputs.pip-audit-ignore }}
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          ARGS=()
+          if [ -n "$REQ_FILE" ]; then
+            ARGS+=(-r "$REQ_FILE")
+          fi
+          if [ -n "$IGNORE_IDS" ]; then
+            IFS=',' read -ra IDS <<< "$IGNORE_IDS"
+            for id in "${IDS[@]}"; do
+              trimmed=$(printf '%s' "$id" | sed 's/^ *//;s/ *$//')
+              if [ -n "$trimmed" ]; then
+                ARGS+=(--ignore-vuln "$trimmed")
+              fi
+            done
+          fi
+          pip-audit "${ARGS[@]}"

@@ -1,0 +1,223 @@
+name: Supabase Migration Check (reusable)
+
+# Validates Supabase SQL migrations at PR time (before they ever hit db push):
+#   1. Naming format: 14-digit timestamp prefix + lowercase snake_case slug.
+#   2. Uniqueness: no duplicate 14-digit timestamp prefixes.
+#   3. Integrity: non-empty valid UTF-8 SQL, balanced BEGIN/COMMIT if used.
+#   4. Immutability (on PRs): refuses modifications/deletions of existing
+#      migrations unless allow-modify-existing is true.
+#   5. Destructive DDL guard: flags DROP TABLE/COLUMN/SCHEMA/VIEW/
+#      MATERIALIZED VIEW, TRUNCATE, and ALTER TABLE ... DROP CONSTRAINT in
+#      added/modified migrations unless the line carries
+#      `-- migration-check:allow-destructive` or allow-destructive is true.
+
+on:
+  workflow_call:
+    inputs:
+      migrations-dir:
+        description: "Relative path to the Supabase migrations directory."
+        required: false
+        type: string
+        default: "supabase/migrations"
+      allow-destructive:
+        description: "Downgrade destructive DDL findings to warnings (default false)."
+        required: false
+        type: boolean
+        default: false
+      allow-modify-existing:
+        description: "Downgrade modified/deleted pre-existing migration findings to warnings (default false)."
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check-migrations:
+    name: Validate Supabase migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check migrations
+        id: check
+        env:
+          MIGRATIONS_DIR: ${{ inputs.migrations-dir }}
+          ALLOW_DESTRUCTIVE: ${{ inputs.allow-destructive }}
+          ALLOW_MODIFY_EXISTING: ${{ inputs.allow-modify-existing }}
+          BASE_REF: ${{ github.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Fetch base branch for PR diff when running in pull_request context
+          if [ -n "${BASE_REF:-}" ]; then
+            if ! git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+              AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+              echo "::add-mask::${AUTH_B64}"
+              GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+                git fetch origin -- "$BASE_REF"
+            fi
+          fi
+
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          migrations_dir = os.environ["MIGRATIONS_DIR"].strip()
+          allow_destructive = os.environ.get("ALLOW_DESTRUCTIVE", "false").lower() == "true"
+          allow_modify_existing = os.environ.get("ALLOW_MODIFY_EXISTING", "false").lower() == "true"
+          base_ref = os.environ.get("BASE_REF", "").strip()
+
+          if (
+              not migrations_dir
+              or migrations_dir.startswith("/")
+              or "\\" in migrations_dir
+              or "\x00" in migrations_dir
+              or any(p in ("", "..", ".") for p in migrations_dir.split("/"))
+              or not re.fullmatch(r"[A-Za-z0-9._/-]+", migrations_dir)
+          ):
+              print(f"::error::Invalid migrations-dir '{migrations_dir}' — expected a safe relative path.")
+              sys.exit(1)
+
+          if not os.path.isdir(migrations_dir):
+              print(f"::notice::Migrations directory '{migrations_dir}' not found — skipping.")
+              sys.exit(0)
+
+          sql_files = sorted(
+              f for f in os.listdir(migrations_dir)
+              if f.endswith(".sql") and os.path.isfile(os.path.join(migrations_dir, f))
+          )
+          if not sql_files:
+              print(f"::notice::No .sql files found in '{migrations_dir}' — skipping.")
+              sys.exit(0)
+
+          errors = []
+          warnings = []
+
+          name_re = re.compile(r"^(\d{14})_[a-z0-9_]+\.sql$")
+          seen_ts = {}
+          begin_re = re.compile(r"^\s*BEGIN(?:\s+(?:WORK|TRANSACTION))?\s*;", re.IGNORECASE | re.MULTILINE)
+          commit_re = re.compile(r"^\s*(?:COMMIT|END)(?:\s+(?:WORK|TRANSACTION))?\s*;", re.IGNORECASE | re.MULTILINE)
+          destructive_patterns = [
+              ("DROP TABLE", re.compile(r"\bDROP\s+TABLE\b", re.IGNORECASE)),
+              ("DROP COLUMN", re.compile(r"\bDROP\s+COLUMN\b", re.IGNORECASE)),
+              ("TRUNCATE", re.compile(r"\bTRUNCATE\b", re.IGNORECASE)),
+              ("DROP SCHEMA", re.compile(r"\bDROP\s+SCHEMA\b", re.IGNORECASE)),
+              ("DROP MATERIALIZED VIEW", re.compile(r"\bDROP\s+MATERIALIZED\s+VIEW\b", re.IGNORECASE)),
+              ("DROP VIEW", re.compile(r"\bDROP\s+VIEW\b", re.IGNORECASE)),
+              ("DROP CONSTRAINT", re.compile(r"\bALTER\s+TABLE\b[\s\S]*?\bDROP\s+CONSTRAINT\b", re.IGNORECASE)),
+          ]
+
+          def strip_sql_comments(text):
+              # Strip /* ... */ block comments while preserving newlines
+              def repl_block(m):
+                  return "\n" * m.group(0).count("\n")
+              no_block = re.sub(r"/\*[\s\S]*?\*/", repl_block, text)
+              cleaned_lines = []
+              for line in no_block.splitlines():
+                  allow = "migration-check:allow-destructive" in line
+                  stripped = re.sub(r"--.*$", "", line)
+                  cleaned_lines.append((stripped, allow))
+              return cleaned_lines
+
+          # 1-3: Structural checks on every .sql file
+          for fname in sql_files:
+              fpath = os.path.join(migrations_dir, fname)
+              m = name_re.match(fname)
+              if not m:
+                  errors.append(f"{fpath}: invalid filename (expected 14-digit timestamp + lowercase snake_case, e.g. 20260101120000_create_users.sql)")
+              else:
+                  ts = m.group(1)
+                  if ts in seen_ts:
+                      errors.append(f"{fpath}: duplicate timestamp prefix '{ts}' (also used by {seen_ts[ts]})")
+                  else:
+                      seen_ts[ts] = fpath
+
+              try:
+                  with open(fpath, "r", encoding="utf-8") as fh:
+                      content = fh.read()
+              except UnicodeDecodeError as exc:
+                  errors.append(f"{fpath}: invalid UTF-8 ({exc})")
+                  continue
+
+              if not content.strip():
+                  errors.append(f"{fpath}: migration file is empty")
+                  continue
+
+              code_only = "\n".join(line for line, _ in strip_sql_comments(content))
+              begins = len(begin_re.findall(code_only))
+              commits = len(commit_re.findall(code_only))
+              if begins != commits:
+                  errors.append(f"{fpath}: unbalanced transaction statements (BEGIN={begins}, COMMIT/END={commits})")
+
+          # Determine changed files for immutability & destructive DDL checks
+          def git_out(args):
+              res = subprocess.run(["git"] + args, capture_output=True, text=True)
+              if res.returncode != 0:
+                  raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr.strip()}")
+              return res.stdout
+
+          def git_ok(args):
+              return subprocess.run(["git"] + args, capture_output=True, text=True).returncode == 0
+
+          modified_or_deleted = []
+          scan_targets = []
+          if base_ref:
+              diff_spec = f"origin/{base_ref}...HEAD"
+              mod_out = git_out(["diff", "--name-only", "--diff-filter=MD", diff_spec, "--", migrations_dir])
+              modified_or_deleted = [p for p in mod_out.splitlines() if p.endswith(".sql")]
+              add_mod_out = git_out(["diff", "--name-only", "--diff-filter=AM", diff_spec, "--", migrations_dir])
+              scan_targets = [p for p in add_mod_out.splitlines() if p.endswith(".sql") and os.path.isfile(p)]
+          elif git_ok(["rev-parse", "--verify", "HEAD~1"]):
+              add_mod_out = git_out(["diff", "--name-only", "--diff-filter=AM", "HEAD~1..HEAD", "--", migrations_dir])
+              scan_targets = [p for p in add_mod_out.splitlines() if p.endswith(".sql") and os.path.isfile(p)]
+
+          # 4: Immutability check on PRs
+          for path in modified_or_deleted:
+              msg = f"{path}: pre-existing migration modified or deleted (add a new forward migration instead)"
+              if allow_modify_existing:
+                  warnings.append(msg)
+              else:
+                  errors.append(msg)
+
+          # 5: Destructive DDL scan on added/modified migrations
+          for path in scan_targets:
+              try:
+                  with open(path, "r", encoding="utf-8") as fh:
+                      content = fh.read()
+              except UnicodeDecodeError:
+                  continue
+              lines = strip_sql_comments(content)
+              for idx, (code_line, allow_line) in enumerate(lines, 1):
+                  if not code_line.strip():
+                      continue
+                  for label, pat in destructive_patterns:
+                      if label == "DROP CONSTRAINT":
+                          # Handle single-line ALTER TABLE ... DROP CONSTRAINT or DROP CONSTRAINT on this line
+                          if re.search(r"\bDROP\s+CONSTRAINT\b", code_line, re.IGNORECASE):
+                              msg = f"{path}:{idx}: destructive DDL detected ({label})"
+                              if allow_line or allow_destructive:
+                                  warnings.append(msg + (" (allowlisted inline)" if allow_line else " (allow-destructive=true)"))
+                              else:
+                                  errors.append(msg + " — add '-- migration-check:allow-destructive' on this line if intentional")
+                      elif pat.search(code_line):
+                          msg = f"{path}:{idx}: destructive DDL detected ({label})"
+                          if allow_line or allow_destructive:
+                              warnings.append(msg + (" (allowlisted inline)" if allow_line else " (allow-destructive=true)"))
+                          else:
+                              errors.append(msg + " — add '-- migration-check:allow-destructive' on this line if intentional")
+
+          for w in warnings:
+              print(f"::warning::{w}")
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print(f"Checked {len(sql_files)} migration(s) ({len(scan_targets)} changed) — passed.")
+          PY

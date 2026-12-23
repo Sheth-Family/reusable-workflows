@@ -226,6 +226,26 @@ on:
         required: false
         type: string
         default: ""
+      enable-image-scan:
+        description: "Run pinned-binary Trivy vulnerability scanning on the built Docker image before pushing to Artifact Registry and deploying. Opt-in initially while existing ventures are brought up to spec; planned to become default-on once all ventures pass cleanly."
+        required: false
+        type: boolean
+        default: false
+      image-scan-severity:
+        description: "Comma-separated Trivy severity levels to fail on when enable-image-scan is true (e.g. 'HIGH,CRITICAL')."
+        required: false
+        type: string
+        default: "HIGH,CRITICAL"
+      image-scan-ignore-unfixed:
+        description: "When true, pass --ignore-unfixed to Trivy so vulnerabilities without a published fix do not fail the image scan."
+        required: false
+        type: boolean
+        default: false
+      trivy-version:
+        description: "Pinned Trivy release version (semver X.Y.Z, without leading 'v') used when enable-image-scan is true."
+        required: false
+        type: string
+        default: "0.77.0"
     secrets:
       SUPABASE_ACCESS_TOKEN:
         description: "Supabase Management API token. Required if run-migrations is true."
@@ -427,7 +447,7 @@ jobs:
           REGION: ${{ inputs.gcp-region }}
         run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
 
-      - name: Build and push image
+      - name: Build image
         env:
           IMAGE: "${{ inputs.gcp-region }}-docker.pkg.dev/${{ inputs.gcp-project-id }}/${{ inputs.gcp-artifact-repo }}/${{ inputs.service }}:${{ github.sha }}"
           NEXT_PUBLIC_ENV: ${{ inputs.next_public_env }}
@@ -455,7 +475,61 @@ jobs:
             done
           fi
           docker build "${BUILD_ARGS[@]}" -t "$IMAGE" .
-          docker push "$IMAGE"
+
+      - name: Scan container image (Trivy)
+        if: inputs.enable-image-scan == true
+        env:
+          IMAGE: "${{ inputs.gcp-region }}-docker.pkg.dev/${{ inputs.gcp-project-id }}/${{ inputs.gcp-artifact-repo }}/${{ inputs.service }}:${{ github.sha }}"
+          TRIVY_VERSION: ${{ inputs.trivy-version }}
+          SEVERITY: ${{ inputs.image-scan-severity }}
+          IGNORE_UNFIXED: ${{ inputs.image-scan-ignore-unfixed }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TRIVY_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid trivy-version '$TRIVY_VERSION' — expected semver X.Y.Z."
+            exit 1
+          fi
+          if ! [[ "$SEVERITY" =~ ^(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL)(,(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL))*$ ]]; then
+            echo "::error::Invalid image-scan-severity '$SEVERITY' — expected comma-separated severities (UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL)."
+            exit 1
+          fi
+          ARCHIVE="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSL \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${ARCHIVE}" \
+            -o /tmp/trivy.tar.gz
+          if [ "$TRIVY_VERSION" = "0.77.0" ]; then
+            echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  /tmp/trivy.tar.gz" | sha256sum -c -
+          else
+            EXPECTED_SHA=$(curl -fsSL "https://api.github.com/repos/aquasecurity/trivy/releases/tags/v${TRIVY_VERSION}" \
+              | jq -r --arg name "$ARCHIVE" '.assets[] | select(.name == $name) | .digest // empty' | sed 's/^sha256://')
+            if ! [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Could not retrieve SHA256 digest for trivy v${TRIVY_VERSION} — failing closed."
+              exit 1
+            fi
+            echo "${EXPECTED_SHA}  /tmp/trivy.tar.gz" | sha256sum -c -
+          fi
+          tar -xzf /tmp/trivy.tar.gz -C /tmp trivy
+          chmod +x /tmp/trivy
+          /tmp/trivy --version
+
+          EXTRA_FLAGS=()
+          if [ "$IGNORE_UNFIXED" = "true" ]; then
+            EXTRA_FLAGS+=(--ignore-unfixed)
+          fi
+          if [ -f .trivyignore ]; then
+            EXTRA_FLAGS+=(--ignorefile .trivyignore)
+          fi
+          /tmp/trivy image \
+            --exit-code 1 \
+            --severity "$SEVERITY" \
+            --no-progress \
+            "${EXTRA_FLAGS[@]}" \
+            "$IMAGE"
+
+      - name: Push image
+        env:
+          IMAGE: "${{ inputs.gcp-region }}-docker.pkg.dev/${{ inputs.gcp-project-id }}/${{ inputs.gcp-artifact-repo }}/${{ inputs.service }}:${{ github.sha }}"
+        run: docker push "$IMAGE"
 
       - name: Apply Supabase migrations
         if: inputs.run-migrations

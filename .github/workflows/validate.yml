@@ -79,3 +79,6 @@ jobs:
 
       - name: Run audit-allowlist unit tests
         run: bash tests/test-ci-checks-audit.sh
+
+      - name: Run supabase-migration-check unit tests
+        run: bash tests/test-supabase-migration-check.sh
