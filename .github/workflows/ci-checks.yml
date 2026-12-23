@@ -133,11 +133,11 @@ jobs:
             echo "::error::Invalid package-manager '$PM' — expected 'npm' or 'pnpm'."
             exit 1
           fi
-          if ! [[ "$TYPECHECK_SCRIPT" =~ ^[A-Za-z0-9:._-]+$ ]]; then
+          if ! [[ "$TYPECHECK_SCRIPT" =~ ^[A-Za-z0-9][A-Za-z0-9:._-]*$ ]]; then
             echo "::error::Invalid typecheck-script '$TYPECHECK_SCRIPT'."
             exit 1
           fi
-          if [ "$RUN_LINT" = "true" ] && ! [[ "$LINT_SCRIPT" =~ ^[A-Za-z0-9:._-]+$ ]]; then
+          if [ "$RUN_LINT" = "true" ] && ! [[ "$LINT_SCRIPT" =~ ^[A-Za-z0-9][A-Za-z0-9:._-]*$ ]]; then
             echo "::error::Invalid lint-script '$LINT_SCRIPT'."
             exit 1
           fi
@@ -244,7 +244,7 @@ jobs:
             exit 1
           fi
           HIGH_OR_CRITICAL=$(echo "$REPORT" | jq -r '.metadata.vulnerabilities.high + .metadata.vulnerabilities.critical')
-          ALLOWED=$(printf '%s\n' "$AUDIT_ALLOWLIST" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | sed '/^$/d' | sort -u)
+          ALLOWED=$(printf '%s\n' "$AUDIT_ALLOWLIST" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sed '/^$/d' | sort -u)
 
           if [ "$HIGH_OR_CRITICAL" = "0" ]; then
             if [ -n "$ALLOWED" ]; then

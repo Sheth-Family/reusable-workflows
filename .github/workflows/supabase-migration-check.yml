@@ -62,12 +62,12 @@ jobs:
               GIT_CONFIG_COUNT=1 \
                 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
                 GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
-                git fetch origin -- "$BASE_REF"
+                git fetch origin -- "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
             fi
           fi
 
           python3 - <<'PY'
-          import os, re, subprocess, sys
+          import bisect, os, re, subprocess, sys
 
           migrations_dir = os.environ["MIGRATIONS_DIR"].strip()
           allow_destructive = os.environ.get("ALLOW_DESTRUCTIVE", "false").lower() == "true"
@@ -102,8 +102,9 @@ jobs:
 
           name_re = re.compile(r"^(\d{14})_[a-z0-9_]+\.sql$")
           seen_ts = {}
-          begin_re = re.compile(r"^\s*BEGIN(?:\s+(?:WORK|TRANSACTION))?\s*;", re.IGNORECASE | re.MULTILINE)
-          commit_re = re.compile(r"^\s*(?:COMMIT|END)(?:\s+(?:WORK|TRANSACTION))?\s*;", re.IGNORECASE | re.MULTILINE)
+          begin_re = re.compile(r"(?:^|;)\s*BEGIN(?:\s+(?:WORK|TRANSACTION))?\s*;", re.IGNORECASE)
+          commit_re = re.compile(r"(?:^|;)\s*(?:COMMIT|END)(?:\s+(?:WORK|TRANSACTION))?\s*;", re.IGNORECASE)
+          dollar_tag_re = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$")
           destructive_patterns = [
               ("DROP TABLE", re.compile(r"\bDROP\s+TABLE\b", re.IGNORECASE)),
               ("DROP COLUMN", re.compile(r"\bDROP\s+COLUMN\b", re.IGNORECASE)),
@@ -111,20 +112,108 @@ jobs:
               ("DROP SCHEMA", re.compile(r"\bDROP\s+SCHEMA\b", re.IGNORECASE)),
               ("DROP MATERIALIZED VIEW", re.compile(r"\bDROP\s+MATERIALIZED\s+VIEW\b", re.IGNORECASE)),
               ("DROP VIEW", re.compile(r"\bDROP\s+VIEW\b", re.IGNORECASE)),
-              ("DROP CONSTRAINT", re.compile(r"\bALTER\s+TABLE\b[\s\S]*?\bDROP\s+CONSTRAINT\b", re.IGNORECASE)),
+              ("DROP CONSTRAINT", re.compile(r"\bDROP\s+CONSTRAINT\b", re.IGNORECASE)),
           ]
 
-          def strip_sql_comments(text):
-              # Strip /* ... */ block comments while preserving newlines
-              def repl_block(m):
-                  return "\n" * m.group(0).count("\n")
-              no_block = re.sub(r"/\*[\s\S]*?\*/", repl_block, text)
-              cleaned_lines = []
-              for line in no_block.splitlines():
-                  allow = "migration-check:allow-destructive" in line
-                  stripped = re.sub(r"--.*$", "", line)
-                  cleaned_lines.append((stripped, allow))
-              return cleaned_lines
+          def lex_sql(text, mask_dollar_quotes=False):
+              """Single-pass SQL lexer preserving line numbers.
+
+              Returns (sanitized_sql, allow_lines) where allow_lines is the set
+              of 1-based line numbers containing a real comment with
+              'migration-check:allow-destructive'.
+              """
+              n = len(text)
+              i = 0
+              line = 1
+              out = []
+              allow_lines = set()
+
+              while i < n:
+                  ch = text[i]
+                  nxt = text[i + 1] if i + 1 < n else ""
+
+                  # Line comment: -- ... \n
+                  if ch == "-" and nxt == "-":
+                      end = text.find("\n", i)
+                      if end == -1:
+                          comment = text[i:]
+                          i = n
+                      else:
+                          comment = text[i:end]
+                          i = end
+                      if "migration-check:allow-destructive" in comment:
+                          allow_lines.add(line)
+                      continue
+
+                  # Block comment: /* ... */
+                  if ch == "/" and nxt == "*":
+                      end = text.find("*/", i + 2)
+                      if end == -1:
+                          comment = text[i:]
+                          i = n
+                      else:
+                          comment = text[i:end + 2]
+                          i = end + 2
+                      if "migration-check:allow-destructive" in comment:
+                          for offset, c in enumerate(comment):
+                              if comment[offset:].startswith("migration-check:allow-destructive"):
+                                  allow_lines.add(line + comment[:offset].count("\n"))
+                      newlines = comment.count("\n")
+                      out.append("\n" * newlines if newlines else " ")
+                      line += newlines
+                      continue
+
+                  # Single-quoted string literal: '...' (with '' escape)
+                  if ch == "'":
+                      i += 1
+                      buf_nl = 0
+                      while i < n:
+                          c = text[i]
+                          if c == "\n":
+                              buf_nl += 1
+                              line += 1
+                              i += 1
+                          elif c == "'":
+                              if i + 1 < n and text[i + 1] == "'":
+                                  i += 2
+                              else:
+                                  i += 1
+                                  break
+                          else:
+                              i += 1
+                      out.append("\n" * buf_nl if buf_nl else " ")
+                      continue
+
+                  # Dollar-quoted string: $$...$$ or $tag$...$tag$
+                  if mask_dollar_quotes and ch == "$":
+                      m = dollar_tag_re.match(text, i)
+                      if m:
+                          tag = m.group(0)
+                          end = text.find(tag, m.end())
+                          if end == -1:
+                              seg = text[i:]
+                              i = n
+                          else:
+                              seg = text[i:end + len(tag)]
+                              i = end + len(tag)
+                          newlines = seg.count("\n")
+                          out.append("\n" * newlines if newlines else " ")
+                          line += newlines
+                          continue
+
+                  if ch == "\n":
+                      line += 1
+                  out.append(ch)
+                  i += 1
+
+              return "".join(out), allow_lines
+
+          def line_starts(text):
+              starts = [0]
+              for idx, ch in enumerate(text):
+                  if ch == "\n":
+                      starts.append(idx + 1)
+              return starts
 
           # 1-3: Structural checks on every .sql file
           for fname in sql_files:
@@ -150,9 +239,12 @@ jobs:
                   errors.append(f"{fpath}: migration file is empty")
                   continue
 
-              code_only = "\n".join(line for line, _ in strip_sql_comments(content))
-              begins = len(begin_re.findall(code_only))
-              commits = len(commit_re.findall(code_only))
+              # Mask dollar-quoted bodies (e.g. PL/pgSQL functions & DO blocks)
+              # so internal BEGIN ... END; blocks don't confuse top-level
+              # transaction statement balancing.
+              tx_code, _ = lex_sql(content, mask_dollar_quotes=True)
+              begins = len(begin_re.findall(tx_code))
+              commits = len(commit_re.findall(tx_code))
               if begins != commits:
                   errors.append(f"{fpath}: unbalanced transaction statements (BEGIN={begins}, COMMIT/END={commits})")
 
@@ -170,12 +262,14 @@ jobs:
           scan_targets = []
           if base_ref:
               diff_spec = f"origin/{base_ref}...HEAD"
-              mod_out = git_out(["diff", "--name-only", "--diff-filter=MD", diff_spec, "--", migrations_dir])
+              # --no-renames ensures renames emit D (old) + A (new) so both
+              # immutability and destructive DDL checks fire cleanly.
+              mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=MD", diff_spec, "--", migrations_dir])
               modified_or_deleted = [p for p in mod_out.splitlines() if p.endswith(".sql")]
-              add_mod_out = git_out(["diff", "--name-only", "--diff-filter=AM", diff_spec, "--", migrations_dir])
+              add_mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=AMC", diff_spec, "--", migrations_dir])
               scan_targets = [p for p in add_mod_out.splitlines() if p.endswith(".sql") and os.path.isfile(p)]
           elif git_ok(["rev-parse", "--verify", "HEAD~1"]):
-              add_mod_out = git_out(["diff", "--name-only", "--diff-filter=AM", "HEAD~1..HEAD", "--", migrations_dir])
+              add_mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=AMC", "HEAD~1..HEAD", "--", migrations_dir])
               scan_targets = [p for p in add_mod_out.splitlines() if p.endswith(".sql") and os.path.isfile(p)]
 
           # 4: Immutability check on PRs
@@ -186,32 +280,25 @@ jobs:
               else:
                   errors.append(msg)
 
-          # 5: Destructive DDL scan on added/modified migrations
+          # 5: Destructive DDL scan on added/modified/copied migrations
           for path in scan_targets:
               try:
                   with open(path, "r", encoding="utf-8") as fh:
                       content = fh.read()
               except UnicodeDecodeError:
                   continue
-              lines = strip_sql_comments(content)
-              for idx, (code_line, allow_line) in enumerate(lines, 1):
-                  if not code_line.strip():
-                      continue
-                  for label, pat in destructive_patterns:
-                      if label == "DROP CONSTRAINT":
-                          # Handle single-line ALTER TABLE ... DROP CONSTRAINT or DROP CONSTRAINT on this line
-                          if re.search(r"\bDROP\s+CONSTRAINT\b", code_line, re.IGNORECASE):
-                              msg = f"{path}:{idx}: destructive DDL detected ({label})"
-                              if allow_line or allow_destructive:
-                                  warnings.append(msg + (" (allowlisted inline)" if allow_line else " (allow-destructive=true)"))
-                              else:
-                                  errors.append(msg + " — add '-- migration-check:allow-destructive' on this line if intentional")
-                      elif pat.search(code_line):
-                          msg = f"{path}:{idx}: destructive DDL detected ({label})"
-                          if allow_line or allow_destructive:
-                              warnings.append(msg + (" (allowlisted inline)" if allow_line else " (allow-destructive=true)"))
-                          else:
-                              errors.append(msg + " — add '-- migration-check:allow-destructive' on this line if intentional")
+              ddl_code, allow_lines = lex_sql(content, mask_dollar_quotes=False)
+              starts = line_starts(ddl_code)
+              for label, pat in destructive_patterns:
+                  for match in pat.finditer(ddl_code):
+                      start_line = bisect.bisect_right(starts, match.start())
+                      end_line = bisect.bisect_right(starts, max(match.start(), match.end() - 1))
+                      allow_line = any(ln in allow_lines for ln in range(start_line, end_line + 1))
+                      msg = f"{path}:{start_line}: destructive DDL detected ({label})"
+                      if allow_line or allow_destructive:
+                          warnings.append(msg + (" (allowlisted inline)" if allow_line else " (allow-destructive=true)"))
+                      else:
+                          errors.append(msg + " — add '-- migration-check:allow-destructive' on this line if intentional")
 
           for w in warnings:
               print(f"::warning::{w}")

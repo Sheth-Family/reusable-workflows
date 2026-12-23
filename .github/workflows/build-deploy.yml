@@ -517,6 +517,7 @@ jobs:
             EXTRA_FLAGS+=(--ignore-unfixed)
           fi
           if [ -f .trivyignore ]; then
+            echo "::notice::Applying .trivyignore exclusions during container image scan."
             EXTRA_FLAGS+=(--ignorefile .trivyignore)
           fi
           /tmp/trivy image \

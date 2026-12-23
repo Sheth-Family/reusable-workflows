@@ -94,14 +94,20 @@ jobs:
           if not is_safe_rel_path(req_file, allow_empty=True, allow_dot=False):
               print(f"::error::Invalid requirements-file '{req_file}' — expected a safe relative path.")
               sys.exit(1)
+          if "\n" in ignore_ids or "\r" in ignore_ids:
+              print("::error::Invalid pip-audit-ignore — must not contain newlines.")
+              sys.exit(1)
           if ignore_ids.strip():
               for raw in ignore_ids.split(","):
                   entry = raw.strip()
                   if not entry:
                       continue
-                  if not re.fullmatch(r"[A-Za-z0-9._-]+", entry):
+                  if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", entry):
                       print(f"::error::Invalid pip-audit-ignore ID '{entry}'.")
                       sys.exit(1)
+          if "\n" in test_env or "\r" in test_env:
+              print("::error::Invalid test-env — must not contain newlines.")
+              sys.exit(1)
           if test_env.strip():
               for raw in test_env.split(","):
                   entry = raw.strip()

@@ -170,6 +170,59 @@ run_check "modify-existing-blocked" "$R9" 1 "pre-existing migration modified or 
 # 10. Modified existing migration allowed via input
 run_check "modify-existing-allowed" "$R9" 0 "::warning::" "false" "true"
 
+# 11. PL/pgSQL dollar-quoted trigger function (BEGIN ... END;) passes transaction check
+R11="${TMP_DIR}/r11"
+init_repo "$R11"
+cat > "$R11/supabase/migrations/20260102000000_trigger.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION set_updated_at()
+RETURNS TRIGGER AS $$
+BEGIN
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+SQL
+git -C "$R11" add . && git -C "$R11" commit -q -m "add trigger"
+run_check "plpgsql-trigger-passes" "$R11" 0 "passed."
+
+# 12. Comment sequence inside string literal does NOT hide destructive DDL
+R12="${TMP_DIR}/r12"
+init_repo "$R12"
+cat > "$R12/supabase/migrations/20260102000000_str_bypass.sql" <<'SQL'
+SELECT '--'; DROP TABLE users;
+SQL
+git -C "$R12" add . && git -C "$R12" commit -q -m "str bypass"
+run_check "string-literal-no-bypass" "$R12" 1 "destructive DDL detected (DROP TABLE)"
+
+# 13. Rename + edit triggers both immutability and destructive DDL checks
+R13="${TMP_DIR}/r13"
+init_repo "$R13"
+git -C "$R13" mv supabase/migrations/20260101000000_init.sql supabase/migrations/20260102000000_renamed.sql
+echo "DROP TABLE a;" >> "$R13/supabase/migrations/20260102000000_renamed.sql"
+git -C "$R13" add . && git -C "$R13" commit -q -m "rename and drop"
+run_check "rename-edit-blocked" "$R13" 1 "pre-existing migration modified or deleted"
+run_check "rename-edit-destructive-caught" "$R13" 1 "destructive DDL detected (DROP TABLE)" "false" "true"
+
+# 14. Multi-line destructive DDL is caught
+R14="${TMP_DIR}/r14"
+init_repo "$R14"
+cat > "$R14/supabase/migrations/20260102000000_multiline_drop.sql" <<'SQL'
+DROP
+TABLE old_items;
+SQL
+git -C "$R14" add . && git -C "$R14" commit -q -m "multiline drop"
+run_check "multiline-drop-blocked" "$R14" 1 "destructive DDL detected (DROP TABLE)"
+
+# 15. Multi-line ALTER TABLE ... DROP CONSTRAINT is caught
+R15="${TMP_DIR}/r15"
+init_repo "$R15"
+cat > "$R15/supabase/migrations/20260102000000_drop_constraint.sql" <<'SQL'
+ALTER TABLE users
+  DROP CONSTRAINT users_pkey;
+SQL
+git -C "$R15" add . && git -C "$R15" commit -q -m "drop constraint"
+run_check "multiline-drop-constraint-blocked" "$R15" 1 "destructive DDL detected (DROP CONSTRAINT)"
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 if [ "$FAIL" -ne 0 ]; then
