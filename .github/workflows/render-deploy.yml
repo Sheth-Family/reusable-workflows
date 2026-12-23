@@ -59,6 +59,7 @@ jobs:
   wait-and-verify:
     name: Wait for Render deploy, smoke test, rollback on failure
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment: demo
     steps:
       - name: Wait for Render's autoDeploy to reach a terminal state

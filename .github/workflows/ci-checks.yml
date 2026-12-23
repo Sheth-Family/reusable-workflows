@@ -78,6 +78,7 @@ jobs:
   quality:
     name: Typecheck + Lint + Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -88,6 +89,7 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ inputs.node-version }}
+          cache: npm
 
       - name: Upgrade npm
         run: |
@@ -133,8 +135,13 @@ jobs:
             exit 1
           fi
           HIGH_OR_CRITICAL=$(echo "$REPORT" | jq -r '.metadata.vulnerabilities.high + .metadata.vulnerabilities.critical')
+          ALLOWED=$(printf '%s\n' "$AUDIT_ALLOWLIST" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | sed '/^$/d' | sort -u)
 
           if [ "$HIGH_OR_CRITICAL" = "0" ]; then
+            if [ -n "$ALLOWED" ]; then
+              echo "::warning::Stale audit-allowlist entries (no high/critical vulnerabilities present — consider removing from your ci-checks.yml wrapper):"
+              echo "$ALLOWED" | awk '{print "  - " $0}'
+            fi
             echo "No high/critical vulnerabilities found."
             exit 0
           fi
@@ -161,20 +168,24 @@ jobs:
             | map(select(startswith("https://github.com/advisories/")))
             | map(ltrimstr("https://github.com/advisories/"))
             | unique | .[]
-          ')
+          ' | sort -u)
           if [ -z "$FOUND" ]; then
             echo "::error::npm audit reported $HIGH_OR_CRITICAL high/critical vulnerabilities, but no GHSA IDs could be extracted — failing closed."
             npm audit --audit-level=high || true
             exit 1
           fi
-          ALLOWED=$(echo "$AUDIT_ALLOWLIST" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | sed '/^$/d')
-          UNALLOWED=$(comm -23 <(echo "$FOUND" | sort) <(echo "$ALLOWED" | sort))
+          UNALLOWED=$(comm -23 <(printf '%s\n' "$FOUND") <(printf '%s\n' "$ALLOWED"))
 
           if [ -n "$ALLOWED" ]; then
-            ALLOWLISTED_PRESENT=$(comm -12 <(echo "$FOUND" | sort) <(echo "$ALLOWED" | sort))
+            ALLOWLISTED_PRESENT=$(comm -12 <(printf '%s\n' "$FOUND") <(printf '%s\n' "$ALLOWED"))
             if [ -n "$ALLOWLISTED_PRESENT" ]; then
               echo "::notice::Allowlisted advisories present in this report (reviewed, justification in this venture's own ci-checks.yml wrapper):"
               echo "$ALLOWLISTED_PRESENT" | awk '{print "  - " $0}'
+            fi
+            STALE=$(comm -13 <(printf '%s\n' "$FOUND") <(printf '%s\n' "$ALLOWED"))
+            if [ -n "$STALE" ]; then
+              echo "::warning::Stale audit-allowlist entries (no longer present in audit report — consider removing from your ci-checks.yml wrapper):"
+              echo "$STALE" | awk '{print "  - " $0}'
             fi
           fi
 

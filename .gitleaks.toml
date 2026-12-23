@@ -1,0 +1,15 @@
+# Gitleaks configuration.
+# Extends the default gitleaks ruleset. Add allowlist entries below only for
+# confirmed false positives, with a "why it's safe" justification inline —
+# never to suppress a real finding.
+
+title = "Reusable Workflows Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "paperclip-board-token"
+description = "Paperclip board API token"
+regex = '''pcp_board_[A-Za-z0-9_-]{16,}'''
+tags = ["key", "paperclip"]

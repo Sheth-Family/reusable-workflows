@@ -84,6 +84,7 @@ jobs:
   promote:
     name: Fast-forward ${{ inputs.main-branch }} to ${{ inputs.commit-sha }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     if: inputs.triggering-conclusion == 'success'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

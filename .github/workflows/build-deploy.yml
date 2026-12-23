@@ -259,6 +259,7 @@ jobs:
   pre-deploy:
     name: Capture prior Cloud Run revision
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # See the "Resolve deployer service account" step below for why this
     # is here — each job that authenticates to GCP declares its own
     # `environment:` and resolves the fallback independently, rather
@@ -351,6 +352,7 @@ jobs:
     name: Run pre-deploy tests
     if: inputs.test-command != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -373,6 +375,7 @@ jobs:
       && needs.pre-deploy.result == 'success'
       && (needs.pre-deploy-tests.result == 'success' || needs.pre-deploy-tests.result == 'skipped')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # See the comment on pre-deploy's environment: above.
     environment: ${{ inputs.environment }}
     permissions:
@@ -914,6 +917,7 @@ jobs:
       && needs.pre-deploy.result == 'success'
       && needs.build-and-deploy.outputs.deployed-revision != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # See the comment on pre-deploy's environment: above. This job is a
     # post-deploy safety net — accepting the (currently theoretical, for
     # every venture's Environments today have zero protection rules
@@ -1205,6 +1209,7 @@ jobs:
     needs: [build-and-deploy, smoke-and-rollback]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions: {}
     steps:
       - name: Fail if a job-worker deploy failed
