@@ -340,6 +340,48 @@ SQL
 git -C "$R28" add . && git -C "$R28" commit -q -m "drop quoted default col"
 run_check "drop-quoted-default-col-blocked" "$R28" 1 "destructive DDL detected (DROP COLUMN)"
 
+# 29. CREATE TRIGGER ... AFTER TRUNCATE passes (not an executable TRUNCATE)
+R29="${TMP_DIR}/r29"
+init_repo "$R29"
+cat > "$R29/supabase/migrations/20260102000000_trigger_truncate.sql" <<'SQL'
+CREATE TRIGGER audit_truncate AFTER TRUNCATE ON users FOR EACH STATEMENT EXECUTE FUNCTION audit_event();
+SQL
+git -C "$R29" add . && git -C "$R29" commit -q -m "trigger on truncate"
+run_check "trigger-after-truncate-passes" "$R29" 0 "passed."
+
+# 30. GRANT/REVOKE TRUNCATE passes (privilege DDL, not TRUNCATE statement)
+R30="${TMP_DIR}/r30"
+init_repo "$R30"
+cat > "$R30/supabase/migrations/20260102000000_grant_revoke_truncate.sql" <<'SQL'
+GRANT TRUNCATE ON users TO service_role;
+REVOKE TRUNCATE ON users FROM anon;
+SQL
+git -C "$R30" add . && git -C "$R30" commit -q -m "grant revoke truncate"
+run_check "grant-revoke-truncate-passes" "$R30" 0 "passed."
+
+# 31. Executable TRUNCATE statements are blocked (direct, TABLE, ONLY, after ;)
+R31="${TMP_DIR}/r31"
+init_repo "$R31"
+cat > "$R31/supabase/migrations/20260102000000_truncate_direct.sql" <<'SQL'
+SELECT 1;
+TRUNCATE ONLY users;
+SQL
+git -C "$R31" add . && git -C "$R31" commit -q -m "truncate only"
+run_check "truncate-only-blocked" "$R31" 1 "destructive DDL detected (TRUNCATE)"
+
+# 32. Executable TRUNCATE inside DO $$ BEGIN ... END; $$ is blocked
+R32="${TMP_DIR}/r32"
+init_repo "$R32"
+cat > "$R32/supabase/migrations/20260102000000_truncate_do_block.sql" <<'SQL'
+DO $$
+BEGIN
+  TRUNCATE TABLE users;
+END;
+$$;
+SQL
+git -C "$R32" add . && git -C "$R32" commit -q -m "truncate in do block"
+run_check "truncate-do-block-blocked" "$R32" 1 "destructive DDL detected (TRUNCATE)"
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 if [ "$FAIL" -ne 0 ]; then
