@@ -286,6 +286,60 @@ SQL
 git -C "$R22" add . && git -C "$R22" commit -q -m "escape string trailing backslash"
 run_check "escape-string-backslash-no-bypass" "$R22" 1 "destructive DDL detected (DROP TABLE)"
 
+# 23. Nested block comment containing apostrophe does NOT hide following DROP TABLE
+R23="${TMP_DIR}/r23"
+init_repo "$R23"
+cat > "$R23/supabase/migrations/20260102000000_nested_comment.sql" <<'SQL'
+/* outer /* inner */ it's still a comment */ DROP TABLE users;
+SQL
+git -C "$R23" add . && git -C "$R23" commit -q -m "nested block comment"
+run_check "nested-block-comment-no-bypass" "$R23" 1 "destructive DDL detected (DROP TABLE)"
+
+# 24. Quoted identifier containing apostrophe does NOT hide following DROP TABLE
+R24="${TMP_DIR}/r24"
+init_repo "$R24"
+cat > "$R24/supabase/migrations/20260102000000_quoted_ident.sql" <<'SQL'
+CREATE TABLE "it's_metadata" (id int); DROP TABLE users;
+SQL
+git -C "$R24" add . && git -C "$R24" commit -q -m "quoted ident apostrophe"
+run_check "quoted-ident-apostrophe-no-bypass" "$R24" 1 "destructive DDL detected (DROP TABLE)"
+
+# 25. Quoted identifier with escaped "" and apostrophe does NOT hide DROP TABLE
+R25="${TMP_DIR}/r25"
+init_repo "$R25"
+cat > "$R25/supabase/migrations/20260102000000_quoted_ident_esc.sql" <<'SQL'
+CREATE TABLE "a""it's" (id int); DROP TABLE users;
+SQL
+git -C "$R25" add . && git -C "$R25" commit -q -m "quoted ident escaped"
+run_check "quoted-ident-escaped-no-bypass" "$R25" 1 "destructive DDL detected (DROP TABLE)"
+
+# 26. Quoted identifier containing SQL keyword does NOT false-positive
+R26="${TMP_DIR}/r26"
+init_repo "$R26"
+cat > "$R26/supabase/migrations/20260102000000_quoted_kw.sql" <<'SQL'
+CREATE TABLE "drop table" (id int);
+SQL
+git -C "$R26" add . && git -C "$R26" commit -q -m "quoted keyword"
+run_check "quoted-ident-keyword-passes" "$R26" 0 "passed."
+
+# 27. Dollar sign inside identifier does NOT start a dollar-quoted string
+R27="${TMP_DIR}/r27"
+init_repo "$R27"
+cat > "$R27/supabase/migrations/20260102000000_ident_dollar.sql" <<'SQL'
+SELECT a$b$ FROM t; DROP TABLE users;
+SQL
+git -C "$R27" add . && git -C "$R27" commit -q -m "ident dollar"
+run_check "ident-dollar-no-bypass" "$R27" 1 "destructive DDL detected (DROP TABLE)"
+
+# 28. Shorthand ALTER TABLE "users" DROP "default" is caught (column named "default")
+R28="${TMP_DIR}/r28"
+init_repo "$R28"
+cat > "$R28/supabase/migrations/20260102000000_drop_quoted_default.sql" <<'SQL'
+ALTER TABLE "users" DROP "default";
+SQL
+git -C "$R28" add . && git -C "$R28" commit -q -m "drop quoted default col"
+run_check "drop-quoted-default-col-blocked" "$R28" 1 "destructive DDL detected (DROP COLUMN)"
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 if [ "$FAIL" -ne 0 ]; then

@@ -185,7 +185,7 @@ jobs:
                   ch = text[i]
                   nxt = text[i + 1] if i + 1 < n else ""
 
-                  # Line comment: -- ... \n
+                  # Line comment: -- ... \n (or EOF)
                   if ch == "-" and nxt == "-":
                       end = text.find("\n", i)
                       if end == -1:
@@ -198,22 +198,59 @@ jobs:
                           allow_lines.add(line_offset + line)
                       continue
 
-                  # Block comment: /* ... */
+                  # Nested block comment: /* ... /* ... */ ... */ (PostgreSQL supports nesting)
                   if ch == "/" and nxt == "*":
-                      end = text.find("*/", i + 2)
-                      if end == -1:
-                          comment = text[i:]
-                          i = n
-                      else:
-                          comment = text[i:end + 2]
-                          i = end + 2
+                      start_i = i
+                      start_line = line
+                      depth = 1
+                      i += 2
+                      nl = 0
+                      while i < n and depth > 0:
+                          if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                              depth += 1
+                              i += 2
+                          elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                              depth -= 1
+                              i += 2
+                          elif text[i] == "\n":
+                              nl += 1
+                              i += 1
+                          else:
+                              i += 1
+                      comment = text[start_i:i]
                       if "migration-check:allow-destructive" in comment:
-                          for offset, _ in enumerate(comment):
+                          for offset in range(len(comment)):
                               if comment[offset:].startswith("migration-check:allow-destructive"):
-                                  allow_lines.add(line_offset + line + comment[:offset].count("\n"))
-                      newlines = comment.count("\n")
-                      out.append("\n" * newlines if newlines else " ")
-                      line += newlines
+                                  allow_lines.add(line_offset + start_line + comment[:offset].count("\n"))
+                      out.append("\n" * nl if nl else " ")
+                      line += nl
+                      continue
+
+                  # Quoted identifier: "..." (with "" escape).
+                  # Mask interior characters with 'x' (preserving quotes and newlines)
+                  # so apostrophes/comment markers/keywords/semicolons inside identifiers
+                  # cannot confuse lexing or cause false positives, while keeping
+                  # ALTER TABLE "..." DROP "..." structure intact.
+                  if ch == '"':
+                      i += 1
+                      out.append('"')
+                      while i < n:
+                          c = text[i]
+                          if c == "\n":
+                              out.append("\n")
+                              line += 1
+                              i += 1
+                          elif c == '"':
+                              if i + 1 < n and text[i + 1] == '"':
+                                  out.append("xx")
+                                  i += 2
+                              else:
+                                  out.append('"')
+                                  i += 1
+                                  break
+                          else:
+                              out.append("x")
+                              i += 1
                       continue
 
                   # Single-quoted string literal: '...' (with '' escape) and
@@ -249,9 +286,10 @@ jobs:
                       continue
 
                   # Dollar-quoted string: $$...$$ or $tag$...$tag$
+                  # Cannot start immediately after an identifier char (a$b$ is an identifier).
                   # Always honor its closing boundary so apostrophes or comment
                   # markers inside $$...$$ cannot swallow subsequent top-level SQL.
-                  if ch == "$":
+                  if ch == "$" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] in ("_", "$"))):
                       m = dollar_tag_re.match(text, i)
                       if m:
                           tag = m.group(0)
