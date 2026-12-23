@@ -38,15 +38,33 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install opengrep
         env:
           OPENGREP_VERSION: ${{ inputs.opengrep-version }}
         run: |
           set -euo pipefail
+          if ! [[ "$OPENGREP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid opengrep-version '$OPENGREP_VERSION' — expected semver X.Y.Z."
+            exit 1
+          fi
           curl -fsSL \
             "https://github.com/opengrep/opengrep/releases/download/v${OPENGREP_VERSION}/opengrep_manylinux_x86" \
             -o /tmp/opengrep
+          if [ "$OPENGREP_VERSION" = "1.29.0" ]; then
+            echo "3365ef49d04893e01338d85d9bbd49b2bd5261ad4c9c0df0a6a0f8d44232ae13  /tmp/opengrep" | sha256sum -c -
+          else
+            # Verify against the GitHub Releases API digest for caller-overridden versions
+            EXPECTED_SHA=$(curl -fsSL "https://api.github.com/repos/opengrep/opengrep/releases/tags/v${OPENGREP_VERSION}" \
+              | jq -r '.assets[] | select(.name == "opengrep_manylinux_x86") | .digest // empty' | sed 's/^sha256://')
+            if ! [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Could not retrieve SHA256 digest for opengrep v${OPENGREP_VERSION} — failing closed."
+              exit 1
+            fi
+            echo "${EXPECTED_SHA}  /tmp/opengrep" | sha256sum -c -
+          fi
           chmod +x /tmp/opengrep
           sudo mv /tmp/opengrep /usr/local/bin/opengrep
           opengrep --version

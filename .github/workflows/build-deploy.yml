@@ -171,6 +171,11 @@ on:
         required: false
         type: string
         default: ""
+      scan-job-execution-service-account:
+        description: "Email of the service account the scan job's OWN container runs as (passed as gcloud run jobs deploy --service-account). Optional — falls back to runtime-service-account when set, avoiding the default Compute Engine SA."
+        required: false
+        type: string
+        default: ""
       scan-job-set-secrets:
         description: "Comma-separated SECRET_ENV_NAME=gcp-secret-name:version pairs for the scan job's OWN container — same format as set_secrets, but this is a separate Cloud Run resource with its own env config, not inherited from the web service. Empty = no secrets mounted (the job will fail at runtime if it needs any)."
         required: false
@@ -235,9 +240,7 @@ on:
         description: "Bearer token for MISSION_CONTROL_URL."
         required: false
 
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
 
 # One deploy per Cloud Run service (project + region + name) at a time. Overlapping runs otherwise
 # race on the service's traffic split: a later run can be rolled back by an
@@ -344,12 +347,37 @@ jobs:
           echo "revision=${REVISION}" >> "$GITHUB_OUTPUT"
           echo "Prior revision: ${REVISION:-<none — first deploy>}"
 
+  pre-deploy-tests:
+    name: Run pre-deploy tests
+    if: inputs.test-command != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run pre-deploy tests
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: |
+          set -euo pipefail
+          bash -euo pipefail -c "$TEST_COMMAND"
+
   build-and-deploy:
     name: Build and deploy (${{ inputs.environment }})
-    needs: pre-deploy
+    needs: [pre-deploy, pre-deploy-tests]
+    if: >-
+      !cancelled()
+      && needs.pre-deploy.result == 'success'
+      && (needs.pre-deploy-tests.result == 'success' || needs.pre-deploy-tests.result == 'skipped')
     runs-on: ubuntu-latest
     # See the comment on pre-deploy's environment: above.
     environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
     # deploy_scan_job/deploy_dispatcher_job both run with
     # continue-on-error: true, so a failure in either does NOT fail this
     # job — that's deliberate, so smoke-and-rollback (needs: this job)
@@ -365,10 +393,8 @@ jobs:
       dispatcher-job-deploy-outcome: ${{ steps.deploy_dispatcher_job.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Run pre-deploy tests
-        if: inputs.test-command != ''
-        run: ${{ inputs.test-command }}
+        with:
+          persist-credentials: false
 
       - name: Resolve deployer service account
         id: resolve-sa
@@ -411,11 +437,17 @@ jobs:
             IFS=',' read -ra PAIRS <<< "$BUILD_SECRETS"
             for pair in "${PAIRS[@]}"; do
               ARG_NAME="${pair%%=*}"
+              if [[ "$ARG_NAME" != NEXT_PUBLIC_* ]]; then
+                echo "::error::Refusing to pass non-public build arg '${ARG_NAME}' via docker --build-arg (persists in OCI image history). Only NEXT_PUBLIC_* args are permitted."
+                exit 1
+              fi
               SECRET_REF="${pair#*=}"
               SECRET_NAME="${SECRET_REF%%:*}"
               SECRET_VERSION="${SECRET_REF#*:}"
               VALUE=$(gcloud secrets versions access "$SECRET_VERSION" --secret="$SECRET_NAME" --project="$PROJECT_ID")
-              echo "::add-mask::${VALUE}"
+              while IFS= read -r line; do
+                [ -n "$line" ] && echo "::add-mask::${line}"
+              done <<< "$VALUE"
               BUILD_ARGS+=(--build-arg "${ARG_NAME}=${VALUE}")
             done
           fi
@@ -445,8 +477,7 @@ jobs:
           # fails with "tenant not found" — a confusing error that looks
           # like a bad password, not a routing problem. Always ask
           # Supabase which pooler this project actually uses.
-          POOLER_HOST=$(curl -sf \
-            -H "Authorization: Bearer ${SUPABASE_ACCESS_TOKEN}" \
+          POOLER_HOST=$(jq -rn --arg v "$SUPABASE_ACCESS_TOKEN" '"header = \"Authorization: Bearer " + ($v | gsub("[\r\n]"; "") | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\""' | curl -sf -K - \
             "https://api.supabase.com/v1/projects/${SUPABASE_PROJECT_REF}/config/database/pooler" \
             | python3 -c "import json,sys; print(json.load(sys.stdin)[0]['db_host'])")
           echo "Resolved pooler host: ${POOLER_HOST}"
@@ -459,10 +490,31 @@ jobs:
           # `postgres` to `postgres.[ref]` per Supabase pooler auth
           # requirements.
           DB_URL=$(gcloud secrets versions access latest --secret="$DB_URL_SECRET" --project="$PROJECT_ID")
-          echo "::add-mask::${DB_URL}"
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::add-mask::${line}"
+          done <<< "$DB_URL"
+          DB_PASS=$(printf '%s' "$DB_URL" | python3 -c "import re,sys;u=sys.stdin.read().strip();m=re.match(r'postgresql://[^:]+:([^@]+)@',u);print(m.group(1) if m else '')")
+          if [ -n "$DB_PASS" ]; then
+            echo "::add-mask::${DB_PASS}"
+          fi
           POOLER_URL=$(printf '%s' "$DB_URL" | POOLER_HOST="$POOLER_HOST" python3 -c "import re,os,sys;u=sys.stdin.read().strip();m=re.match('postgresql://([^:]+):([^@]+)@db[.]([^.]+)[.]supabase[.]co:[0-9]+/([^?]*)',u);print('postgresql://'+m.group(1)+'.'+m.group(3)+':'+m.group(2)+'@'+os.environ['POOLER_HOST']+':5432/'+m.group(4) if m else u)")
-          echo "::add-mask::${POOLER_URL}"
-          npx supabase db push --db-url "$POOLER_URL"
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::add-mask::${line}"
+          done <<< "$POOLER_URL"
+          # Install pinned Supabase CLI binary with SHA256 verification instead
+          # of unpinned `npx supabase` (prevents registry/local node_modules hijack
+          # inside the privileged deploy job).
+          SUPABASE_VERSION="3.8.0"
+          SUPABASE_SHA256="2400039a779e802bd6b347e153162b6bc22e9961d160e3fabe14d032a9dffc96"
+          curl -fsSL \
+            "https://github.com/supabase/cli/releases/download/v${SUPABASE_VERSION}/supabase_${SUPABASE_VERSION}_linux_amd64.tar.gz" \
+            -o /tmp/supabase.tar.gz
+          echo "${SUPABASE_SHA256}  /tmp/supabase.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/supabase.tar.gz -C /tmp supabase
+          chmod +x /tmp/supabase
+          # Supabase CLI 3.8+ aborts non-interactive runs without --yes and
+          # deprecated --db-url in favor of --remote=<url>.
+          /tmp/supabase db push --remote="$POOLER_URL" --yes
 
       - name: Deploy to Cloud Run
         id: deploy_service
@@ -575,6 +627,8 @@ jobs:
           COMMAND: ${{ inputs.scan-job-command }}
           JOB_ARGS: ${{ inputs.scan-job-args }}
           RUNTIME_SA: ${{ inputs.scan-job-runtime-service-account }}
+          EXEC_SA: ${{ inputs.scan-job-execution-service-account }}
+          WEB_RUNTIME_SA: ${{ inputs.runtime-service-account }}
           JOB_SECRETS: ${{ inputs.scan-job-set-secrets }}
           JOB_ENV_VARS: ${{ inputs.scan-job-set-env-vars }}
           OTHER_JOB_NAME: ${{ inputs.dispatcher-job-name }}
@@ -623,6 +677,10 @@ jobs:
             EXTRA_FLAGS+=(--set-env-vars="$JOB_ENV_VARS")
           else
             EXTRA_FLAGS+=(--clear-env-vars)
+          fi
+          SCAN_EXEC_SA="${EXEC_SA:-$WEB_RUNTIME_SA}"
+          if [ -n "$SCAN_EXEC_SA" ]; then
+            EXTRA_FLAGS+=(--service-account="$SCAN_EXEC_SA")
           fi
           # `gcloud run jobs deploy` creates on first run, updates on every
           # later one — same CI-owned pattern as `gcloud run deploy` for the
@@ -784,7 +842,9 @@ jobs:
         run: |
           set -euo pipefail
           DD_API_KEY=$(gcloud secrets versions access latest --secret="$DD_API_KEY_SECRET" --project="$PROJECT_ID" 2>/dev/null || echo "")
-          echo "::add-mask::${DD_API_KEY}"
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::add-mask::${line}"
+          done <<< "$DD_API_KEY"
           if [ -z "$DD_API_KEY" ]; then
             echo "⚠️  ${DD_API_KEY_SECRET} not accessible — skipping Datadog deploy event"
             exit 0
@@ -802,11 +862,10 @@ jobs:
               alert_type: "info",
               source_type_name: "github"
             }')
-          RESPONSE=$(curl -s -o /tmp/dd_event.json -w '%{http_code}' \
-            -X POST "https://api.${DD_SITE}/api/v1/events" \
-            -H "Content-Type: application/json" \
-            -H "DD-API-KEY: ${DD_API_KEY}" \
-            -d "$PAYLOAD")
+          RESPONSE=$(jq -rn --arg v "$DD_API_KEY" '"header = \"Content-Type: application/json\"\nheader = \"DD-API-KEY: " + ($v | gsub("[\r\n]"; "") | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\""' \
+            | curl -s -K - -o /tmp/dd_event.json -w '%{http_code}' \
+              -X POST "https://api.${DD_SITE}/api/v1/events" \
+              -d "$PAYLOAD")
           if [ "$RESPONSE" = "202" ]; then
             echo "✅ Datadog deploy event sent (env=$DD_ENV sha=${SHA:0:7})"
           else
@@ -822,6 +881,7 @@ jobs:
           CF_ZONE_ID: ${{ inputs.cloudflare-zone-id }}
           PURGE_URLS: ${{ inputs.cloudflare-purge-urls }}
         run: |
+          set -euo pipefail
           if [ -z "$CF_API_TOKEN" ]; then
             echo "⚠️  cloudflare-zone-id is set but CLOUDFLARE_API_TOKEN secret is missing — skipping cache purge"
             exit 0
@@ -831,11 +891,10 @@ jobs:
             exit 0
           fi
           PAYLOAD=$(python3 -c "import json,os; print(json.dumps({'files': os.environ['PURGE_URLS'].split(',')}))")
-          RESPONSE=$(curl -s -X POST \
-            "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/purge_cache" \
-            -H "Authorization: Bearer ${CF_API_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "$PAYLOAD")
+          RESPONSE=$(jq -rn --arg v "$CF_API_TOKEN" '"header = \"Authorization: Bearer " + ($v | gsub("[\r\n]"; "") | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"\nheader = \"Content-Type: application/json\""' \
+            | curl -s -K - -X POST \
+              "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/purge_cache" \
+              -d "$PAYLOAD")
           SUCCESS=$(echo "$RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('success', False))" 2>/dev/null || echo "false")
           if [ "$SUCCESS" = "True" ]; then
             echo "✅ Cloudflare cache purged"
@@ -1042,10 +1101,15 @@ jobs:
           SERVICE: ${{ inputs.service }}
           PROJECT_ID: ${{ inputs.gcp-project-id }}
         run: |
+          set -euo pipefail
+          if ! [[ "$SERVICE" =~ ^[a-z][a-z0-9-]{0,48}$ ]]; then
+            echo "::error::Invalid Cloud Run service name '$SERVICE' — skipping log audit."
+            exit 1
+          fi
           echo "Scanning Cloud Run logs for DB errors (last 10 min)..."
           ENTRIES=$(gcloud logging read \
             "resource.type=cloud_run_revision \
-             AND resource.labels.service_name=${SERVICE} \
+             AND resource.labels.service_name=\"${SERVICE}\" \
              AND severity>=ERROR \
              AND (textPayload=~\"ECONNREFUSED|connect.*refused|auth.*fail|pool.*exhaust|supabase.*error|postgres.*error\" \
                  OR jsonPayload.message=~\"ECONNREFUSED|connect.*refused|auth.*fail|pool.*exhaust\")" \
@@ -1079,6 +1143,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_URL: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: |
+          set -euo pipefail
           # From the rollback step itself: smoke can be skipped without a
           # rollback (superseded run), a rollback can follow a failed traffic
           # check before smoke ever ran, the rollback can decline to act, and
@@ -1113,11 +1178,10 @@ jobs:
           echo "Evidence:"
           cat /tmp/smoke-evidence.json
           if [ -n "${MISSION_CONTROL_URL:-}" ]; then
-            curl -sf -X POST "${MISSION_CONTROL_URL}/ingest" \
-              -H "Authorization: Bearer ${MISSION_CONTROL_INGEST_TOKEN}" \
-              -H "Content-Type: application/json" \
-              -d @/tmp/smoke-evidence.json \
-              || echo "⚠️  Mission Control ingest failed (non-blocking)"
+            jq -rn --arg v "$MISSION_CONTROL_INGEST_TOKEN" '"header = \"Authorization: Bearer " + ($v | gsub("[\r\n]"; "") | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"\nheader = \"Content-Type: application/json\""' \
+              | curl -sf -K - -X POST "${MISSION_CONTROL_URL}/ingest" \
+                -d @/tmp/smoke-evidence.json \
+                || echo "⚠️  Mission Control ingest failed (non-blocking)"
           fi
 
       - name: Upload smoke evidence artifact
@@ -1141,6 +1205,7 @@ jobs:
     needs: [build-and-deploy, smoke-and-rollback]
     if: always()
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Fail if a job-worker deploy failed
         env:

@@ -59,6 +59,7 @@ jobs:
   wait-and-verify:
     name: Wait for Render deploy, smoke test, rollback on failure
     runs-on: ubuntu-latest
+    environment: demo
     steps:
       - name: Wait for Render's autoDeploy to reach a terminal state
         id: wait
@@ -68,12 +69,19 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          if ! [[ "$SERVICE_ID" =~ ^srv-[a-z0-9]+$ ]]; then
+            echo "::error::Invalid Render service ID '$SERVICE_ID' — expected srv-[a-z0-9]+."
+            exit 1
+          fi
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid commit SHA '$SHA'."
+            exit 1
+          fi
           echo "Waiting for a Render deploy of commit ${SHA:0:7} on ${SERVICE_ID}..."
           target_id=""
           status=""
           for i in $(seq 1 40); do
-            deploys=$(curl -sf \
-              -H "Authorization: Bearer ${RENDER_API_KEY}" \
+            deploys=$(jq -rn --arg v "$RENDER_API_KEY" '"header = \"Authorization: Bearer " + ($v | gsub("[\r\n]"; "") | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\""' | curl -sf -K - \
               "https://api.render.com/v1/services/${SERVICE_ID}/deploys?limit=5")
             # Render's response is a list of {deploy: {...}} envelopes, newest first.
             # Render's docs describe list-endpoint items as paired with a
@@ -82,16 +90,16 @@ jobs:
             # resource itself — but the exact shape isn't confirmed against
             # a live call. entry.get('deploy', entry) handles either shape:
             # unwraps if present, uses the entry directly if not.
-            match=$(echo "$deploys" | python3 -c "
-          import json, sys
+            match=$(printf '%s' "$deploys" | SHA="$SHA" python3 -c '
+          import json, os, sys
           deploys = json.load(sys.stdin)
-          sha = '${SHA}'
+          sha = os.environ["SHA"]
           for entry in deploys:
-              d = entry.get('deploy', entry)
-              if d.get('commit', {}).get('id', '') == sha:
-                  print(f\"{d['id']}\t{d['status']}\")
+              d = entry.get("deploy", entry)
+              if d.get("commit", {}).get("id", "") == sha:
+                  print(d["id"] + "\t" + d["status"])
                   break
-          ")
+          ')
             if [ -n "$match" ]; then
               target_id="${match%%$'\t'*}"
               status="${match##*$'\t'}"
@@ -111,6 +119,10 @@ jobs:
           done
           if [ "$status" != "live" ]; then
             echo "::error::Timed out waiting for Render deploy to go live (last status: ${status:-none})."
+            exit 1
+          fi
+          if ! [[ "$target_id" =~ ^dep-[a-z0-9]+$ ]]; then
+            echo "::error::Unexpected Render deploy ID format returned by API: '${target_id}'."
             exit 1
           fi
           echo "target_id=${target_id}" >> "$GITHUB_OUTPUT"
@@ -147,33 +159,41 @@ jobs:
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           SERVICE_ID: ${{ inputs.render-web-service-id }}
+          TARGET_ID: ${{ steps.wait.outputs.target_id }}
         run: |
           set -euo pipefail
-          deploys=$(curl -sf \
-            -H "Authorization: Bearer ${RENDER_API_KEY}" \
+          if ! [[ "$SERVICE_ID" =~ ^srv-[a-z0-9]+$ ]]; then
+            echo "::error::Invalid Render service ID '$SERVICE_ID'."
+            exit 1
+          fi
+          deploys=$(jq -rn --arg v "$RENDER_API_KEY" '"header = \"Authorization: Bearer " + ($v | gsub("[\r\n]"; "") | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\""' | curl -sf -K - \
             "https://api.render.com/v1/services/${SERVICE_ID}/deploys?limit=10")
           # First "live" deploy that ISN'T the one we just failed on.
-          prior_id=$(echo "$deploys" | python3 -c "
-          import json, sys
+          prior_id=$(printf '%s' "$deploys" | TARGET_ID="$TARGET_ID" python3 -c '
+          import json, os, sys
           deploys = json.load(sys.stdin)
-          skip = '${{ steps.wait.outputs.target_id }}'
+          skip = os.environ["TARGET_ID"]
           for entry in deploys:
-              d = entry.get('deploy', entry)
-              if d.get('status') == 'live' and d.get('id') != skip:
-                  print(d['id'])
+              d = entry.get("deploy", entry)
+              if d.get("status") == "live" and d.get("id") != skip:
+                  print(d["id"])
                   break
-          ")
+          ')
           if [ -z "$prior_id" ]; then
             echo "⚠️  No prior successful deploy found — nothing to roll back to (first deploy?)."
             echo "rolled_back=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          if ! [[ "$prior_id" =~ ^dep-[a-z0-9]+$ ]]; then
+            echo "::error::Unexpected prior Render deploy ID format: '${prior_id}'."
+            exit 1
+          fi
           echo "⏪ Rolling back ${SERVICE_ID} to ${prior_id} ..."
-          curl -sf -X POST \
-            -H "Authorization: Bearer ${RENDER_API_KEY}" \
-            -H "Content-Type: application/json" \
-            "https://api.render.com/v1/services/${SERVICE_ID}/rollback" \
-            -d "{\"deployId\": \"${prior_id}\"}"
+          ROLLBACK_PAYLOAD=$(jq -nc --arg id "$prior_id" '{deployId: $id}')
+          jq -rn --arg v "$RENDER_API_KEY" '"header = \"Authorization: Bearer " + ($v | gsub("[\r\n]"; "") | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"\nheader = \"Content-Type: application/json\""' \
+            | curl -sf -K - -X POST \
+              "https://api.render.com/v1/services/${SERVICE_ID}/rollback" \
+              -d "$ROLLBACK_PAYLOAD"
           echo "rolled_back=true" >> "$GITHUB_OUTPUT"
           echo "prior_id=${prior_id}" >> "$GITHUB_OUTPUT"
           echo "✅ Rollback triggered — ${prior_id}"
@@ -190,6 +210,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_URL: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: |
+          set -euo pipefail
           jq -n \
             --arg event "post_deploy_smoke" \
             --arg service_id "$SERVICE_ID" \
@@ -205,11 +226,10 @@ jobs:
           echo "Evidence:"
           cat /tmp/smoke-evidence.json
           if [ -n "${MISSION_CONTROL_URL:-}" ]; then
-            curl -sf -X POST "${MISSION_CONTROL_URL}/ingest" \
-              -H "Authorization: Bearer ${MISSION_CONTROL_INGEST_TOKEN}" \
-              -H "Content-Type: application/json" \
-              -d @/tmp/smoke-evidence.json \
-              || echo "⚠️  Mission Control ingest failed (non-blocking)"
+            jq -rn --arg v "$MISSION_CONTROL_INGEST_TOKEN" '"header = \"Authorization: Bearer " + ($v | gsub("[\r\n]"; "") | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"\nheader = \"Content-Type: application/json\""' \
+              | curl -sf -K - -X POST "${MISSION_CONTROL_URL}/ingest" \
+                -d @/tmp/smoke-evidence.json \
+                || echo "⚠️  Mission Control ingest failed (non-blocking)"
           fi
 
       - name: Upload smoke evidence artifact

@@ -25,13 +25,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Check commit exists in staging branch
         env:
           STAGING_BRANCH: ${{ inputs.staging-branch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git fetch origin "$STAGING_BRANCH"
+          # Keep persist-credentials: false on checkout and pass a transient
+          # header via GIT_CONFIG_* env vars so private repos can fetch the
+          # staging branch without writing credentials to .git/config or argv.
+          AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+          echo "::add-mask::${AUTH_B64}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git fetch origin -- "$STAGING_BRANCH"
           if git merge-base --is-ancestor "$GITHUB_SHA" "origin/$STAGING_BRANCH"; then
             echo "✅ Commit $GITHUB_SHA exists in $STAGING_BRANCH — safe to promote to prod"
           else
