@@ -81,6 +81,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -119,12 +121,33 @@ jobs:
         env:
           AUDIT_ALLOWLIST: ${{ inputs.audit-allowlist }}
         run: |
+          set -euo pipefail
           REPORT=$(npm audit --audit-level=high --json || true)
+          if [ -z "$REPORT" ]; then
+            echo "::error::npm audit produced empty output — failing closed."
+            exit 1
+          fi
+          if ! echo "$REPORT" | jq -e '(has("error") | not) and ((.metadata.vulnerabilities? // null) | (type == "object") and (.high | type == "number") and (.critical | type == "number"))' >/dev/null; then
+            echo "::error::npm audit returned an error or unexpected JSON payload — failing closed."
+            echo "$REPORT" | head -c 1000
+            exit 1
+          fi
           HIGH_OR_CRITICAL=$(echo "$REPORT" | jq -r '.metadata.vulnerabilities.high + .metadata.vulnerabilities.critical')
 
           if [ "$HIGH_OR_CRITICAL" = "0" ]; then
             echo "No high/critical vulnerabilities found."
             exit 0
+          fi
+
+          NON_GHSA=$(echo "$REPORT" | jq -r '
+            [.. | objects | select((.severity == "high" or .severity == "critical") and (has("url") or has("title"))) | select((.url? // "") | startswith("https://github.com/advisories/") | not) | (.title? // .name? // "unknown")]
+            | unique | .[]
+          ')
+          if [ -n "$NON_GHSA" ]; then
+            echo "::error::High/critical vulnerabilities without a GHSA advisory URL cannot be allowlisted — failing closed:"
+            echo "$NON_GHSA" | awk '{print "  - " $0}'
+            npm audit --audit-level=high || true
+            exit 1
           fi
 
           # Every distinct GHSA advisory id present anywhere in the report
@@ -139,6 +162,11 @@ jobs:
             | map(ltrimstr("https://github.com/advisories/"))
             | unique | .[]
           ')
+          if [ -z "$FOUND" ]; then
+            echo "::error::npm audit reported $HIGH_OR_CRITICAL high/critical vulnerabilities, but no GHSA IDs could be extracted — failing closed."
+            npm audit --audit-level=high || true
+            exit 1
+          fi
           ALLOWED=$(echo "$AUDIT_ALLOWLIST" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | sed '/^$/d')
           UNALLOWED=$(comm -23 <(echo "$FOUND" | sort) <(echo "$ALLOWED" | sort))
 
