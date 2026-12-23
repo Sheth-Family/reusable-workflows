@@ -268,6 +268,24 @@ SQL
 git -C "$R20" add . && git -C "$R20" commit -q -m "dollar apostrophe bypass"
 run_check "dollar-quote-apostrophe-no-bypass" "$R20" 1 "destructive DDL detected (DROP TABLE)"
 
+# 21. PostgreSQL E'...' backslash-escaped quote does NOT hide following DROP TABLE
+R21="${TMP_DIR}/r21"
+init_repo "$R21"
+cat > "$R21/supabase/migrations/20260102000000_escape_str_quote.sql" <<'SQL'
+SELECT E'it\'s a value'; DROP TABLE users;
+SQL
+git -C "$R21" add . && git -C "$R21" commit -q -m "escape string quote"
+run_check "escape-string-quote-no-bypass" "$R21" 1 "destructive DDL detected (DROP TABLE)"
+
+# 22. PostgreSQL E'...' doubled trailing backslash does NOT swallow closing quote
+R22="${TMP_DIR}/r22"
+init_repo "$R22"
+cat > "$R22/supabase/migrations/20260102000000_escape_str_backslash.sql" <<'SQL'
+SELECT E'foo\\'; DROP TABLE users;
+SQL
+git -C "$R22" add . && git -C "$R22" commit -q -m "escape string trailing backslash"
+run_check "escape-string-backslash-no-bypass" "$R22" 1 "destructive DDL detected (DROP TABLE)"
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 if [ "$FAIL" -ne 0 ]; then

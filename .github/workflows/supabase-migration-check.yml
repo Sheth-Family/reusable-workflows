@@ -216,13 +216,24 @@ jobs:
                       line += newlines
                       continue
 
-                  # Single-quoted string literal: '...' (with '' escape)
+                  # Single-quoted string literal: '...' (with '' escape) and
+                  # PostgreSQL escape string: E'...' / e'...' (with \. escapes)
                   if ch == "'":
+                      is_escape_str = (
+                          i > 0
+                          and text[i - 1] in ("e", "E")
+                          and (i == 1 or not (text[i - 2].isalnum() or text[i - 2] in ("_", "$")))
+                      )
                       i += 1
                       buf_nl = 0
                       while i < n:
                           c = text[i]
-                          if c == "\n":
+                          if is_escape_str and c == "\\" and i + 1 < n:
+                              if text[i + 1] == "\n":
+                                  buf_nl += 1
+                                  line += 1
+                              i += 2
+                          elif c == "\n":
                               buf_nl += 1
                               line += 1
                               i += 1
