@@ -512,7 +512,9 @@ jobs:
           echo "${SUPABASE_SHA256}  /tmp/supabase.tar.gz" | sha256sum -c -
           tar -xzf /tmp/supabase.tar.gz -C /tmp supabase
           chmod +x /tmp/supabase
-          /tmp/supabase db push --db-url "$POOLER_URL"
+          # Supabase CLI 3.8+ aborts non-interactive runs without --yes and
+          # deprecated --db-url in favor of --remote=<url>.
+          /tmp/supabase db push --remote="$POOLER_URL" --yes
 
       - name: Deploy to Cloud Run
         id: deploy_service
