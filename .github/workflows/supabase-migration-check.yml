@@ -86,23 +86,68 @@ jobs:
               sys.exit(1)
 
           if not os.path.isdir(migrations_dir):
-              print(f"::notice::Migrations directory '{migrations_dir}' not found — skipping.")
-              sys.exit(0)
-
-          sql_files = sorted(
-              f for f in os.listdir(migrations_dir)
-              if f.endswith(".sql") and os.path.isfile(os.path.join(migrations_dir, f))
-          )
-          if not sql_files:
-              print(f"::notice::No .sql files found in '{migrations_dir}' — skipping.")
-              sys.exit(0)
+              print(f"::notice::Migrations directory '{migrations_dir}' not found.")
+              sql_files = []
+          else:
+              sql_files = sorted(
+                  f for f in os.listdir(migrations_dir)
+                  if f.endswith(".sql") and os.path.isfile(os.path.join(migrations_dir, f))
+              )
 
           errors = []
           warnings = []
 
+          # Determine changed files first so PR deletion/empty-dir bypasses are caught
+          def git_out(args):
+              res = subprocess.run(["git"] + args, capture_output=True, text=True)
+              if res.returncode != 0:
+                  raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr.strip()}")
+              return res.stdout
+
+          def git_ok(args):
+              return subprocess.run(["git"] + args, capture_output=True, text=True).returncode == 0
+
+          modified_or_deleted = []
+          scan_targets = []
+          if base_ref:
+              diff_spec = f"origin/{base_ref}...HEAD"
+              # --no-renames ensures renames emit D (old) + A (new) so both
+              # immutability and destructive DDL checks fire cleanly.
+              mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=MD", diff_spec, "--", migrations_dir])
+              modified_or_deleted = [p for p in mod_out.splitlines() if p.endswith(".sql")]
+              add_mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=AMC", diff_spec, "--", migrations_dir])
+              scan_targets = [p for p in add_mod_out.splitlines() if p.endswith(".sql") and os.path.isfile(p)]
+          elif git_ok(["rev-parse", "--verify", "HEAD~1"]):
+              add_mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=AMC", "HEAD~1..HEAD", "--", migrations_dir])
+              scan_targets = [p for p in add_mod_out.splitlines() if p.endswith(".sql") and os.path.isfile(p)]
+
+          # 4: Immutability check on PRs (runs even when directory is now empty/removed)
+          for path in modified_or_deleted:
+              msg = f"{path}: pre-existing migration modified or deleted (add a new forward migration instead)"
+              if allow_modify_existing:
+                  warnings.append(msg)
+              else:
+                  errors.append(msg)
+
+          if not sql_files:
+              for w in warnings:
+                  print(f"::warning::{w}")
+              if errors:
+                  for e in errors:
+                      print(f"::error::{e}")
+                  sys.exit(1)
+              print(f"::notice::No .sql files found in '{migrations_dir}' — skipping structural checks.")
+              sys.exit(0)
+
           name_re = re.compile(r"^(\d{14})_[a-z0-9_]+\.sql$")
           seen_ts = {}
-          begin_re = re.compile(r"(?:^|;)\s*BEGIN(?:\s+(?:WORK|TRANSACTION))?\s*;", re.IGNORECASE)
+          begin_re = re.compile(
+              r"(?:^|;)\s*(?:BEGIN(?:\s+(?:WORK|TRANSACTION))?|START\s+TRANSACTION)"
+              r"(?:(?:\s+|\s*,\s*)(?:ISOLATION\s+LEVEL\s+(?:SERIALIZABLE|REPEATABLE\s+READ|READ\s+COMMITTED|READ\s+UNCOMMITTED)"
+              r"|READ\s+(?:WRITE|ONLY)|(?:NOT\s+)?DEFERRABLE))*"
+              r"\s*;",
+              re.IGNORECASE,
+          )
           commit_re = re.compile(r"(?:^|;)\s*(?:COMMIT|END)(?:\s+(?:WORK|TRANSACTION))?\s*;", re.IGNORECASE)
           dollar_tag_re = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$")
           destructive_patterns = [
@@ -114,9 +159,17 @@ jobs:
               ("DROP VIEW", re.compile(r"\bDROP\s+VIEW\b", re.IGNORECASE)),
               ("DROP CONSTRAINT", re.compile(r"\bDROP\s+CONSTRAINT\b", re.IGNORECASE)),
           ]
+          alter_table_header_re = re.compile(
+              r"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:\"[^\"]+\"|[A-Za-z0-9_$]+)(?:\.(?:\"[^\"]+\"|[A-Za-z0-9_$]+))?(?:\s*\*)?\s+",
+              re.IGNORECASE,
+          )
+          drop_shorthand_re = re.compile(
+              r"^DROP\s+(?!COLUMN\b|CONSTRAINT\b|DEFAULT\b|NOT\s+NULL\b|IDENTITY\b|EXPRESSION\b)(?:IF\s+EXISTS\s+)?(?:\"[^\"]+\"|[A-Za-z_][A-Za-z0-9_$]*)",
+              re.IGNORECASE,
+          )
 
-          def lex_sql(text, mask_dollar_quotes=False):
-              """Single-pass SQL lexer preserving line numbers.
+          def lex_sql(text, mask_dollar_quotes=False, line_offset=0):
+              """Single-pass SQL lexer preserving line numbers and dollar-quote boundaries.
 
               Returns (sanitized_sql, allow_lines) where allow_lines is the set
               of 1-based line numbers containing a real comment with
@@ -142,7 +195,7 @@ jobs:
                           comment = text[i:end]
                           i = end
                       if "migration-check:allow-destructive" in comment:
-                          allow_lines.add(line)
+                          allow_lines.add(line_offset + line)
                       continue
 
                   # Block comment: /* ... */
@@ -155,9 +208,9 @@ jobs:
                           comment = text[i:end + 2]
                           i = end + 2
                       if "migration-check:allow-destructive" in comment:
-                          for offset, c in enumerate(comment):
+                          for offset, _ in enumerate(comment):
                               if comment[offset:].startswith("migration-check:allow-destructive"):
-                                  allow_lines.add(line + comment[:offset].count("\n"))
+                                  allow_lines.add(line_offset + line + comment[:offset].count("\n"))
                       newlines = comment.count("\n")
                       out.append("\n" * newlines if newlines else " ")
                       line += newlines
@@ -185,20 +238,35 @@ jobs:
                       continue
 
                   # Dollar-quoted string: $$...$$ or $tag$...$tag$
-                  if mask_dollar_quotes and ch == "$":
+                  # Always honor its closing boundary so apostrophes or comment
+                  # markers inside $$...$$ cannot swallow subsequent top-level SQL.
+                  if ch == "$":
                       m = dollar_tag_re.match(text, i)
                       if m:
                           tag = m.group(0)
                           end = text.find(tag, m.end())
                           if end == -1:
-                              seg = text[i:]
+                              inner = text[m.end():]
+                              close_len = 0
                               i = n
                           else:
-                              seg = text[i:end + len(tag)]
-                              i = end + len(tag)
-                          newlines = seg.count("\n")
-                          out.append("\n" * newlines if newlines else " ")
-                          line += newlines
+                              inner = text[m.end():end]
+                              close_len = len(tag)
+                              i = end + close_len
+                          if mask_dollar_quotes:
+                              newlines = inner.count("\n")
+                              out.append("\n" * newlines if newlines else " ")
+                          else:
+                              inner_clean, inner_allows = lex_sql(
+                                  inner,
+                                  mask_dollar_quotes=False,
+                                  line_offset=line_offset + line - 1,
+                              )
+                              allow_lines.update(inner_allows)
+                              out.append(" " * len(tag))
+                              out.append(inner_clean)
+                              out.append(" " * close_len)
+                          line += inner.count("\n")
                           continue
 
                   if ch == "\n":
@@ -207,6 +275,35 @@ jobs:
                   i += 1
 
               return "".join(out), allow_lines
+
+          def find_shorthand_drop_columns(ddl_code):
+              """Find ALTER TABLE ... DROP [IF EXISTS] <col> (without COLUMN keyword)."""
+              hits = []
+              pos = 0
+              for stmt in ddl_code.split(";"):
+                  stmt_start = pos
+                  pos += len(stmt) + 1
+                  hm = alter_table_header_re.match(stmt)
+                  if not hm:
+                      continue
+                  # Split action clauses at top-level commas (outside parentheses)
+                  body = stmt[hm.end():]
+                  base = stmt_start + hm.end()
+                  depth = 0
+                  clause_start = 0
+                  for idx, ch in enumerate(body + ","):
+                      if ch == "(":
+                          depth += 1
+                      elif ch == ")" and depth > 0:
+                          depth -= 1
+                      elif ch == "," and depth == 0:
+                          raw_clause = body[clause_start:idx]
+                          lead_ws = len(raw_clause) - len(raw_clause.lstrip())
+                          clause = raw_clause.lstrip()
+                          if drop_shorthand_re.match(clause):
+                              hits.append((base + clause_start + lead_ws, base + idx))
+                          clause_start = idx + 1
+              return hits
 
           def line_starts(text):
               starts = [0]
@@ -248,38 +345,6 @@ jobs:
               if begins != commits:
                   errors.append(f"{fpath}: unbalanced transaction statements (BEGIN={begins}, COMMIT/END={commits})")
 
-          # Determine changed files for immutability & destructive DDL checks
-          def git_out(args):
-              res = subprocess.run(["git"] + args, capture_output=True, text=True)
-              if res.returncode != 0:
-                  raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr.strip()}")
-              return res.stdout
-
-          def git_ok(args):
-              return subprocess.run(["git"] + args, capture_output=True, text=True).returncode == 0
-
-          modified_or_deleted = []
-          scan_targets = []
-          if base_ref:
-              diff_spec = f"origin/{base_ref}...HEAD"
-              # --no-renames ensures renames emit D (old) + A (new) so both
-              # immutability and destructive DDL checks fire cleanly.
-              mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=MD", diff_spec, "--", migrations_dir])
-              modified_or_deleted = [p for p in mod_out.splitlines() if p.endswith(".sql")]
-              add_mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=AMC", diff_spec, "--", migrations_dir])
-              scan_targets = [p for p in add_mod_out.splitlines() if p.endswith(".sql") and os.path.isfile(p)]
-          elif git_ok(["rev-parse", "--verify", "HEAD~1"]):
-              add_mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=AMC", "HEAD~1..HEAD", "--", migrations_dir])
-              scan_targets = [p for p in add_mod_out.splitlines() if p.endswith(".sql") and os.path.isfile(p)]
-
-          # 4: Immutability check on PRs
-          for path in modified_or_deleted:
-              msg = f"{path}: pre-existing migration modified or deleted (add a new forward migration instead)"
-              if allow_modify_existing:
-                  warnings.append(msg)
-              else:
-                  errors.append(msg)
-
           # 5: Destructive DDL scan on added/modified/copied migrations
           for path in scan_targets:
               try:
@@ -299,6 +364,15 @@ jobs:
                           warnings.append(msg + (" (allowlisted inline)" if allow_line else " (allow-destructive=true)"))
                       else:
                           errors.append(msg + " — add '-- migration-check:allow-destructive' on this line if intentional")
+              for h_start, h_end in find_shorthand_drop_columns(ddl_code):
+                  start_line = bisect.bisect_right(starts, h_start)
+                  end_line = bisect.bisect_right(starts, max(h_start, h_end - 1))
+                  allow_line = any(ln in allow_lines for ln in range(start_line, end_line + 1))
+                  msg = f"{path}:{start_line}: destructive DDL detected (DROP COLUMN)"
+                  if allow_line or allow_destructive:
+                      warnings.append(msg + (" (allowlisted inline)" if allow_line else " (allow-destructive=true)"))
+                  else:
+                      errors.append(msg + " — add '-- migration-check:allow-destructive' on this line if intentional")
 
           for w in warnings:
               print(f"::warning::{w}")

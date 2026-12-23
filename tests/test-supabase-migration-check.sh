@@ -223,6 +223,51 @@ SQL
 git -C "$R15" add . && git -C "$R15" commit -q -m "drop constraint"
 run_check "multiline-drop-constraint-blocked" "$R15" 1 "destructive DDL detected (DROP CONSTRAINT)"
 
+# 16. Deleting all migrations (empty directory / removed dir) is caught on PR
+R16="${TMP_DIR}/r16"
+init_repo "$R16"
+git -C "$R16" rm -q supabase/migrations/20260101000000_init.sql
+git -C "$R16" commit -q -m "delete all migrations"
+run_check "delete-all-migrations-blocked" "$R16" 1 "pre-existing migration modified or deleted"
+
+# 17. BEGIN with comma-separated transaction modes balances properly with COMMIT
+R17="${TMP_DIR}/r17"
+init_repo "$R17"
+cat > "$R17/supabase/migrations/20260102000000_serializable.sql" <<'SQL'
+BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE;
+CREATE TABLE events (id uuid PRIMARY KEY);
+COMMIT;
+SQL
+git -C "$R17" add . && git -C "$R17" commit -q -m "serializable tx"
+run_check "begin-transaction-mode-passes" "$R17" 0 "passed."
+
+# 18. Shorthand ALTER TABLE ... DROP <col> (without COLUMN keyword) is caught
+R18="${TMP_DIR}/r18"
+init_repo "$R18"
+cat > "$R18/supabase/migrations/20260102000000_drop_col_short.sql" <<'SQL'
+ALTER TABLE users DROP email;
+SQL
+git -C "$R18" add . && git -C "$R18" commit -q -m "drop col shorthand"
+run_check "drop-col-shorthand-blocked" "$R18" 1 "destructive DDL detected (DROP COLUMN)"
+
+# 19. Non-column ALTER TABLE ... ALTER COLUMN ... DROP DEFAULT/NOT NULL passes
+R19="${TMP_DIR}/r19"
+init_repo "$R19"
+cat > "$R19/supabase/migrations/20260102000000_alter_drop_default.sql" <<'SQL'
+ALTER TABLE users ALTER COLUMN email DROP DEFAULT, ALTER COLUMN email DROP NOT NULL;
+SQL
+git -C "$R19" add . && git -C "$R19" commit -q -m "alter drop default"
+run_check "alter-drop-default-passes" "$R19" 0 "passed."
+
+# 20. Apostrophe inside dollar-quoted string does NOT hide following DROP TABLE
+R20="${TMP_DIR}/r20"
+init_repo "$R20"
+cat > "$R20/supabase/migrations/20260102000000_dollar_apostrophe.sql" <<'SQL'
+SELECT $$it's a value$$; DROP TABLE users;
+SQL
+git -C "$R20" add . && git -C "$R20" commit -q -m "dollar apostrophe bypass"
+run_check "dollar-quote-apostrophe-no-bypass" "$R20" 1 "destructive DDL detected (DROP TABLE)"
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 if [ "$FAIL" -ne 0 ]; then
