@@ -161,6 +161,21 @@ constraint, not a general pattern.
   Render's `autoDeploy` on `demo` to reach a terminal state for the exact commit,
   runs a post-deploy smoke test, triggers a rollback to the prior `live` deploy
   on failure, and emits/uploads Mission Control smoke evidence.
+- `rollback.yml` — on-demand manual rollback for Cloud Run (`platform: cloud-run`)
+  or Render (`platform: render`). Shares `build-deploy.yml`'s concurrency group
+  on Cloud Run, validates all target identifiers, shifts traffic or triggers
+  Render rollback, optionally smoke-tests and emits a Datadog `warning` event,
+  and emits/uploads a `manual_rollback` Mission Control evidence record.
+- `release.yml` — repo-local `workflow_dispatch` release automation. Verifies
+  it runs on `main` with a green `Validate` run on `HEAD`, validates semver,
+  creates the annotated `vX.Y.Z` tag and GitHub Release (with generated release
+  notes), and optionally updates the floating major tag (`v1`). Supports
+  `dry-run: true`.
+- `check-pinned-tools.yml` — repo-local weekly freshness check (plus
+  `workflow_dispatch`) for non-Dependabot pinned CLI tools and packages
+  (`actionlint`, `gitleaks`, `opengrep`, `supabase-cli`, `trivy`, `npm`,
+  `pglast`). Maintains a single deduplicated tracking issue labeled
+  `dependencies` and `infra` (auto-closing it when everything is up to date).
 - `validate.yml` — repo self-validation triggered on PRs and pushes to `main`.
   Reuses `ci-lint-workflows.yml` (`actionlint` + `shellcheck`) and
   `secret-scan.yml` (`gitleaks` with `.gitleaks.toml`), enforces 40-character

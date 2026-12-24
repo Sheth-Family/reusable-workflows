@@ -1,0 +1,178 @@
+name: Check Pinned Tools
+
+# Dependabot tracks `uses:` action SHAs, but not CLI binaries or packages
+# pinned inside shell scripts (actionlint, gitleaks, opengrep, supabase CLI,
+# trivy, npm, pglast). This weekly check compares pinned versions against
+# upstream releases and keeps a single deduplicated tracking issue up to date.
+
+on:
+  schedule:
+    - cron: "0 14 * * 1"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-tools:
+    name: Compare pinned CLI/package versions to upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check upstream versions and sync tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, urllib.error, urllib.request
+
+          repo = os.environ["REPO"]
+          token = os.environ["GH_TOKEN"]
+          issue_title = "chore(deps): pinned CLI tool updates available"
+          issue_labels = ["dependencies", "infra"]
+
+          gh_headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "Content-Type": "application/json",
+              "User-Agent": "reusable-workflows-tool-check",
+          }
+
+          def get_json(url, headers=None):
+              req = urllib.request.Request(url, headers=headers or {"User-Agent": "reusable-workflows-tool-check"})
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def read_file(path):
+              with open(path, "r", encoding="utf-8") as fh:
+                  return fh.read()
+
+          def parse_pin(path, pattern, name):
+              m = re.search(pattern, read_file(path))
+              if not m:
+                  raise RuntimeError(f"Could not parse pinned version for {name} in {path}")
+              return m.group(1)
+
+          def norm_ver(v):
+              return v.strip().lstrip("v")
+
+          def is_prerelease(v):
+              return bool(re.search(r"(?:^|[0-9.\-])(a|b|alpha|beta|rc|dev|pre)[0-9]*$", norm_ver(v), re.IGNORECASE) or "-" in norm_ver(v))
+
+          def ver_tuple(v):
+              parts = re.findall(r"\d+", norm_ver(v))
+              return tuple(int(p) for p in parts)
+
+          checks = [
+              ("actionlint", ".github/workflows/ci-lint-workflows.yml", r"releases/download/v([0-9]+\.[0-9]+\.[0-9]+)/actionlint_", "github", "rhysd/actionlint"),
+              ("gitleaks", ".github/workflows/secret-scan.yml", r'GITLEAKS_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"', "github", "gitleaks/gitleaks"),
+              ("opengrep", ".github/workflows/opengrep-scan.yml", r'default:\s*"([0-9]+\.[0-9]+\.[0-9]+)"', "github", "opengrep/opengrep"),
+              ("supabase-cli", ".github/workflows/build-deploy.yml", r'SUPABASE_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"', "github", "supabase/cli"),
+              ("trivy", ".github/workflows/build-deploy.yml", r'trivy-version:[\s\S]{0,300}?default:\s*"([0-9]+\.[0-9]+\.[0-9]+)"', "github", "aquasecurity/trivy"),
+              ("npm", ".github/workflows/ci-checks.yml", r"npm install -g npm@([0-9]+\.[0-9]+\.[0-9]+)", "npm", "npm"),
+              ("pglast", ".github/workflows/supabase-migration-check.yml", r"pglast==([0-9]+(?:\.[0-9]+)+)", "pypi", "pglast"),
+          ]
+
+          outdated = []
+          errors = []
+          for name, path, pattern, source, ref in checks:
+              current = parse_pin(path, pattern, name)
+              try:
+                  if source == "github":
+                      data = get_json(f"https://api.github.com/repos/{ref}/releases/latest", gh_headers)
+                      latest = norm_ver(data["tag_name"])
+                      url = data["html_url"]
+                  elif source == "npm":
+                      data = get_json(f"https://registry.npmjs.org/{ref}/latest")
+                      latest = norm_ver(data["version"])
+                      url = f"https://www.npmjs.com/package/{ref}/v/{latest}"
+                  elif source == "pypi":
+                      data = get_json(f"https://pypi.org/pypi/{ref}/json")
+                      latest = norm_ver(data["info"]["version"])
+                      url = f"https://pypi.org/project/{ref}/{latest}/"
+                  else:
+                      continue
+              except Exception as exc:
+                  errors.append(f"{name}: failed to query upstream ({exc})")
+                  continue
+
+              if is_prerelease(latest):
+                  print(f"{name}: pinned={current} latest={latest} (skipped pre-release)")
+                  continue
+              status = "outdated" if ver_tuple(latest) > ver_tuple(current) else "up-to-date"
+              print(f"{name}: pinned={current} latest={latest} ({status})")
+              if status == "outdated":
+                  outdated.append((name, path, current, latest, url))
+
+          if errors:
+              for e in errors:
+                  print(f"::warning::{e}")
+
+          # Find existing open tracking issue
+          issues = get_json(f"https://api.github.com/repos/{repo}/issues?state=open&per_page=100", gh_headers)
+          existing = next((i for i in issues if i.get("title") == issue_title and "pull_request" not in i), None)
+
+          if not outdated:
+              if errors:
+                  print("::warning::Skipping auto-close because one or more upstream checks failed.")
+                  raise SystemExit(0)
+              if existing:
+                  req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/issues/{existing['number']}",
+                      data=json.dumps({"state": "closed"}).encode("utf-8"),
+                      method="PATCH",
+                      headers=gh_headers,
+                  )
+                  with urllib.request.urlopen(req):
+                      print(f"Closed issue #{existing['number']} — all pinned tools are up to date.")
+              else:
+                  print("All pinned tools are up to date; no tracking issue needed.")
+              raise SystemExit(0)
+
+          if existing and errors:
+              print("::warning::Skipping tracking issue body overwrite because one or more upstream checks failed (avoiding dropped entries).")
+              raise SystemExit(0)
+
+          rows = "\n".join(
+              f"| `{name}` | `{path}` | `{cur}` | [`{lat}`]({url}) |"
+              for name, path, cur, lat, url in outdated
+          )
+          warn_section = ""
+          if errors:
+              warn_section = "\n\n> **Note:** The following upstream checks failed during this run:\n" + "\n".join(f"> - {e}" for e in errors) + "\n"
+          body = (
+              "The following pinned CLI binaries / packages have newer upstream releases:\n\n"
+              "| Tool | File | Pinned | Latest |\n"
+              "| --- | --- | --- | --- |\n"
+              f"{rows}\n\n"
+              "When bumping a binary or wheel, update both the version and its verified SHA256 digest.\n"
+              f"{warn_section}"
+          )
+
+          if existing:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/issues/{existing['number']}",
+                  data=json.dumps({"body": body, "labels": issue_labels}).encode("utf-8"),
+                  method="PATCH",
+                  headers=gh_headers,
+              )
+              with urllib.request.urlopen(req):
+                  print(f"Updated existing tracking issue #{existing['number']}.")
+          else:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/issues",
+                  data=json.dumps({"title": issue_title, "body": body, "labels": issue_labels}).encode("utf-8"),
+                  method="POST",
+                  headers=gh_headers,
+              )
+              with urllib.request.urlopen(req) as resp:
+                  created = json.loads(resp.read().decode("utf-8"))
+              print(f"Opened tracking issue #{created['number']}: {created['html_url']}")
+          PY
