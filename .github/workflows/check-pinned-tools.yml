@@ -63,6 +63,9 @@ jobs:
           def norm_ver(v):
               return v.strip().lstrip("v")
 
+          def is_prerelease(v):
+              return bool(re.search(r"(?:^|[0-9.\-])(a|b|alpha|beta|rc|dev|pre)[0-9]*$", norm_ver(v), re.IGNORECASE) or "-" in norm_ver(v))
+
           def ver_tuple(v):
               parts = re.findall(r"\d+", norm_ver(v))
               return tuple(int(p) for p in parts)
@@ -100,6 +103,9 @@ jobs:
                   errors.append(f"{name}: failed to query upstream ({exc})")
                   continue
 
+              if is_prerelease(latest):
+                  print(f"{name}: pinned={current} latest={latest} (skipped pre-release)")
+                  continue
               status = "outdated" if ver_tuple(latest) > ver_tuple(current) else "up-to-date"
               print(f"{name}: pinned={current} latest={latest} ({status})")
               if status == "outdated":
@@ -114,6 +120,9 @@ jobs:
           existing = next((i for i in issues if i.get("title") == issue_title and "pull_request" not in i), None)
 
           if not outdated:
+              if errors:
+                  print("::warning::Skipping auto-close because one or more upstream checks failed.")
+                  raise SystemExit(0)
               if existing:
                   req = urllib.request.Request(
                       f"https://api.github.com/repos/{repo}/issues/{existing['number']}",
@@ -127,16 +136,24 @@ jobs:
                   print("All pinned tools are up to date; no tracking issue needed.")
               raise SystemExit(0)
 
+          if existing and errors:
+              print("::warning::Skipping tracking issue body overwrite because one or more upstream checks failed (avoiding dropped entries).")
+              raise SystemExit(0)
+
           rows = "\n".join(
               f"| `{name}` | `{path}` | `{cur}` | [`{lat}`]({url}) |"
               for name, path, cur, lat, url in outdated
           )
+          warn_section = ""
+          if errors:
+              warn_section = "\n\n> **Note:** The following upstream checks failed during this run:\n" + "\n".join(f"> - {e}" for e in errors) + "\n"
           body = (
               "The following pinned CLI binaries / packages have newer upstream releases:\n\n"
               "| Tool | File | Pinned | Latest |\n"
               "| --- | --- | --- | --- |\n"
               f"{rows}\n\n"
               "When bumping a binary or wheel, update both the version and its verified SHA256 digest.\n"
+              f"{warn_section}"
           )
 
           if existing:
