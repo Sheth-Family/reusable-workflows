@@ -1,0 +1,556 @@
+name: Supabase Migration Check (reusable)
+
+# Validates Supabase SQL migrations at PR time (before they ever hit db push)
+# using PostgreSQL's real parser via hash-pinned pglast (libpg_query):
+#   1. Naming format: 14-digit timestamp prefix + lowercase snake_case slug.
+#   2. Uniqueness: no duplicate 14-digit timestamp prefixes.
+#   3. Integrity & syntax: non-empty valid UTF-8 SQL, symlink rejection,
+#      real PostgreSQL syntax parsing, and balanced top-level transactions
+#      (ignoring BEGIN ATOMIC / PL/pgSQL blocks automatically).
+#   4. Immutability (on PRs): refuses modifications, deletions, renames, or
+#      type-changes (symlinks) of pre-existing migrations unless
+#      allow-modify-existing is true.
+#   5. Destructive DDL guard (AST-based): inspects DropStmt (TABLE, SCHEMA,
+#      VIEW, MATERIALIZED VIEW), TruncateStmt, AlterTableStmt (AT_DropColumn,
+#      AT_DropConstraint), SQL-standard function bodies (sql_body), SQL/PLpgSQL
+#      DO and function bodies (including single-quoted, E'...', and dollar-quoted
+#      strings), and static PL/pgSQL EXECUTE '...' statements. Flags unless an
+#      actual SQL comment carries `migration-check:allow-destructive` or
+#      allow-destructive is true.
+
+on:
+  workflow_call:
+    inputs:
+      migrations-dir:
+        description: "Relative path to the Supabase migrations directory."
+        required: false
+        type: string
+        default: "supabase/migrations"
+      allow-destructive:
+        description: "Downgrade destructive DDL findings to warnings (default false)."
+        required: false
+        type: boolean
+        default: false
+      allow-modify-existing:
+        description: "Downgrade modified/deleted pre-existing migration findings to warnings (default false)."
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check-migrations:
+    name: Validate Supabase migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned pglast
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/pglast-venv
+          # pglast 8.9 (libpg_query) has zero runtime dependencies.
+          # Hash-pinned cp312 wheels for linux x86_64, linux aarch64, and macOS arm64.
+          cat > /tmp/pglast-requirements.txt <<'REQ'
+          pglast==8.9 \
+            --hash=sha256:8e77490a0d9f589c35c7bd25318ed95ccb3c93aef5d362a5b82890f63284d440 \
+            --hash=sha256:93be5cfea643e1fc40a7e0b2b98ed1d430fe6345e2a37d7c173e5d140a13f099 \
+            --hash=sha256:42d951836469d9b521a35dec809dbfb368f4611b391b2cc845803d3f7b9edd7e
+          REQ
+          /tmp/pglast-venv/bin/pip install --quiet --no-deps --only-binary=:all: --require-hashes -r /tmp/pglast-requirements.txt
+
+      - name: Check migrations
+        id: check
+        env:
+          MIGRATIONS_DIR: ${{ inputs.migrations-dir }}
+          ALLOW_DESTRUCTIVE: ${{ inputs.allow-destructive }}
+          ALLOW_MODIFY_EXISTING: ${{ inputs.allow-modify-existing }}
+          BASE_REF: ${{ github.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Fetch base branch for PR diff when running in pull_request context
+          if [ -n "${BASE_REF:-}" ]; then
+            if ! git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+              AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+              echo "::add-mask::${AUTH_B64}"
+              GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+                git fetch origin -- "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            fi
+          fi
+
+          "${PGLAST_PYTHON:-/tmp/pglast-venv/bin/python}" - <<'PY'
+          import bisect, os, re, subprocess, sys
+          import pglast
+          from pglast import ast, enums, parser
+
+          migrations_dir = os.environ["MIGRATIONS_DIR"].strip()
+          allow_destructive = os.environ.get("ALLOW_DESTRUCTIVE", "false").lower() == "true"
+          allow_modify_existing = os.environ.get("ALLOW_MODIFY_EXISTING", "false").lower() == "true"
+          base_ref = os.environ.get("BASE_REF", "").strip()
+
+          if (
+              not migrations_dir
+              or migrations_dir.startswith("/")
+              or "\\" in migrations_dir
+              or "\x00" in migrations_dir
+              or any(p in ("", "..", ".") for p in migrations_dir.split("/"))
+              or not re.fullmatch(r"[A-Za-z0-9._/-]+", migrations_dir)
+          ):
+              print(f"::error::Invalid migrations-dir '{migrations_dir}' — expected a safe relative path.")
+              sys.exit(1)
+
+          # Reject symlinks in any prefix of migrations_dir (fail closed)
+          prefix_parts = migrations_dir.split("/")
+          for idx in range(1, len(prefix_parts) + 1):
+              prefix = "/".join(prefix_parts[:idx])
+              if os.path.islink(prefix):
+                  print(f"::error::{prefix}: symlinks are not permitted in migrations directory path.")
+                  sys.exit(1)
+
+          errors = []
+          warnings = []
+
+          if not os.path.isdir(migrations_dir):
+              print(f"::notice::Migrations directory '{migrations_dir}' not found.")
+              sql_files = []
+          else:
+              sql_files = []
+              for f in sorted(os.listdir(migrations_dir)):
+                  if not f.endswith(".sql"):
+                      continue
+                  fpath = os.path.join(migrations_dir, f)
+                  if os.path.islink(fpath):
+                      errors.append(f"{fpath}: symlinks are not permitted in migrations directory")
+                  elif os.path.isfile(fpath):
+                      sql_files.append(f)
+
+          # Determine changed files first so PR deletion/empty-dir/symlink bypasses are caught
+          def git_out(args):
+              res = subprocess.run(["git"] + args, capture_output=True, text=True)
+              if res.returncode != 0:
+                  raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr.strip()}")
+              return res.stdout
+
+          def git_ok(args):
+              return subprocess.run(["git"] + args, capture_output=True, text=True).returncode == 0
+
+          modified_or_deleted = []
+          scan_targets = []
+          if base_ref:
+              diff_spec = f"origin/{base_ref}...HEAD"
+              # --no-renames ensures renames emit D (old) + A (new) so both
+              # immutability and destructive DDL checks fire cleanly. Include T
+              # so replacing a migration with a symlink is caught as well.
+              mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=MDT", diff_spec, "--", migrations_dir])
+              modified_or_deleted = [p for p in mod_out.splitlines() if p.endswith(".sql")]
+              add_mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=AMCT", diff_spec, "--", migrations_dir])
+              scan_targets = [
+                  p for p in add_mod_out.splitlines()
+                  if p.endswith(".sql") and os.path.isfile(p) and not os.path.islink(p)
+              ]
+          elif git_ok(["rev-parse", "--verify", "HEAD~1"]):
+              add_mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=AMCT", "HEAD~1..HEAD", "--", migrations_dir])
+              scan_targets = [
+                  p for p in add_mod_out.splitlines()
+                  if p.endswith(".sql") and os.path.isfile(p) and not os.path.islink(p)
+              ]
+
+          # 4: Immutability check on PRs (runs even when directory is now empty/removed)
+          for path in modified_or_deleted:
+              msg = f"{path}: pre-existing migration modified or deleted (add a new forward migration instead)"
+              if allow_modify_existing:
+                  warnings.append(msg)
+              else:
+                  errors.append(msg)
+
+          if not sql_files:
+              for w in warnings:
+                  print(f"::warning::{w}")
+              if errors:
+                  for e in errors:
+                      print(f"::error::{e}")
+                  sys.exit(1)
+              print(f"::notice::No .sql files found in '{migrations_dir}' — skipping structural checks.")
+              sys.exit(0)
+
+          ALLOW_MARKER = b"migration-check:allow-destructive"
+
+          DROP_LABELS = {
+              enums.ObjectType.OBJECT_TABLE: "DROP TABLE",
+              enums.ObjectType.OBJECT_SCHEMA: "DROP SCHEMA",
+              enums.ObjectType.OBJECT_VIEW: "DROP VIEW",
+              enums.ObjectType.OBJECT_MATVIEW: "DROP MATERIALIZED VIEW",
+          }
+
+          TX_BEGIN_KINDS = {
+              enums.TransactionStmtKind.TRANS_STMT_BEGIN,
+              enums.TransactionStmtKind.TRANS_STMT_START,
+          }
+          TX_END_KINDS = {
+              enums.TransactionStmtKind.TRANS_STMT_COMMIT,
+              enums.TransactionStmtKind.TRANS_STMT_ROLLBACK,
+          }
+
+          def byte_line_starts(raw_bytes):
+              starts = [0]
+              pos = 0
+              while True:
+                  nl = raw_bytes.find(b"\n", pos)
+                  if nl == -1:
+                      break
+                  starts.append(nl + 1)
+                  pos = nl + 1
+              return starts
+
+          def offset_to_line(starts, byte_offset):
+              if byte_offset < 0:
+                  return 1
+              return bisect.bisect_right(starts, byte_offset)
+
+          def scan_sql_metadata(sql_text):
+              """Scan SQL once with PostgreSQL's lexer.
+
+              Returns (non_comment_toks, allow_lines, code_lines) where:
+              - non_comment_toks: list of (start, end, name) tuples
+              - allow_lines: set of 1-based line numbers containing a real
+                SQL_COMMENT/C_COMMENT with 'migration-check:allow-destructive'
+              - code_lines: set of 1-based line numbers containing any
+                non-comment token
+              """
+              raw = sql_text.encode("utf-8")
+              starts = byte_line_starts(raw)
+              non_comment_toks = []
+              allow_lines = set()
+              code_lines = set()
+              try:
+                  tokens = parser.scan(sql_text)
+              except Exception:
+                  return non_comment_toks, allow_lines, code_lines
+              for tok in tokens:
+                  if tok.name in ("SQL_COMMENT", "C_COMMENT"):
+                      slice_bytes = raw[tok.start:tok.end + 1]
+                      idx = 0
+                      while True:
+                          found = slice_bytes.find(ALLOW_MARKER, idx)
+                          if found == -1:
+                              break
+                          allow_lines.add(offset_to_line(starts, tok.start + found))
+                          idx = found + len(ALLOW_MARKER)
+                  else:
+                      non_comment_toks.append((tok.start, tok.end, tok.name))
+                      s_ln = offset_to_line(starts, tok.start)
+                      e_ln = offset_to_line(starts, tok.end)
+                      for ln in range(s_ln, e_ln + 1):
+                          code_lines.add(ln)
+              return non_comment_toks, allow_lines, code_lines
+
+          def extract_allow_lines(sql_text):
+              _, allow_lines, _ = scan_sql_metadata(sql_text)
+              return allow_lines
+
+          def statement_span_and_exempt(starts, start_off, end_off, non_comment_toks, allow_lines, code_lines):
+              """Map a RawStmt byte slice to its actual non-comment token line span
+              and check whether a real allow-destructive comment applies to it.
+
+              Accepts:
+              - any allow comment on a line inside [tok_start_line, tok_end_line]
+              - a standalone allow comment on line (tok_start_line - 1) ONLY when
+                that line has no non-comment tokens (prevents a trailing comment on
+                the previous statement from exempting the next statement).
+              """
+              st_toks = [t for t in non_comment_toks if t[0] >= start_off and t[1] < end_off]
+              if st_toks:
+                  s_line = offset_to_line(starts, st_toks[0][0])
+                  e_line = offset_to_line(starts, st_toks[-1][1])
+              else:
+                  s_line = offset_to_line(starts, start_off)
+                  e_line = offset_to_line(starts, max(start_off, end_off - 1))
+              inline_ok = any(ln in allow_lines for ln in range(s_line, e_line + 1))
+              if not inline_ok and (s_line - 1) in allow_lines and (s_line - 1) not in code_lines:
+                  inline_ok = True
+              return s_line, e_line, inline_ok
+
+          def record_destructive(path, line, label, exempted, reason):
+              msg = f"{path}:{line}: destructive DDL detected ({label})"
+              if exempted:
+                  warnings.append(f"{msg} ({reason})")
+              else:
+                  errors.append(f"{msg} — add '-- migration-check:allow-destructive' on this statement if intentional")
+
+          def def_elem_str(option):
+              arg = option.arg
+              if isinstance(arg, ast.String):
+                  return arg.sval
+              if isinstance(arg, (tuple, list)):
+                  vals = [x.sval for x in arg if isinstance(x, ast.String)]
+                  return vals if vals else None
+              return None
+
+          def inspect_procedural_body(body_str, lang, path, outer_start, outer_end, outer_allowed, orig_stmt_sql=None):
+              body_allow_lines = extract_allow_lines(body_str)
+
+              if lang == "sql":
+                  try:
+                      body_stmts = pglast.parse_sql(body_str)
+                  except pglast.Error as exc:
+                      errors.append(f"{path}:{outer_start}: SQL syntax error in SQL function body: {exc}")
+                      return
+                  body_raw = body_str.encode("utf-8")
+                  body_starts = byte_line_starts(body_raw)
+                  b_toks, b_allows, b_code_lines = scan_sql_metadata(body_str)
+                  for brs in body_stmts:
+                      b_start_off = max(0, brs.stmt_location or 0)
+                      b_end_off = b_start_off + brs.stmt_len if (brs.stmt_len or 0) > 0 else len(body_raw)
+                      _, _, inline_ok = statement_span_and_exempt(body_starts, b_start_off, b_end_off, b_toks, b_allows, b_code_lines)
+                      check_ast_node(
+                          brs.stmt,
+                          path,
+                          outer_start,
+                          outer_end,
+                          inline_ok or outer_allowed,
+                          "allowlisted inline" if inline_ok else ("allow-destructive=true" if allow_destructive else "allowlisted on enclosing statement"),
+                      )
+                  return
+
+              if lang == "plpgsql":
+                  if orig_stmt_sql is not None:
+                      # Parse the real CREATE FUNCTION statement directly so RETURNS trigger
+                      # (NEW/OLD/TG_*), return types, and parameter names resolve natively.
+                      parse_target = orig_stmt_sql
+                  else:
+                      # Pick a dollar-quote tag guaranteed not to occur inside body_str.
+                      # No extra newline after {tag} so libpg_query lineno matches body_str 1:1.
+                      tag_idx = 0
+                      while True:
+                          tag = f"$pglast_{tag_idx}$"
+                          if tag not in body_str:
+                              break
+                          tag_idx += 1
+                      parse_target = f"CREATE FUNCTION _pglast_check() RETURNS void LANGUAGE plpgsql AS {tag}{body_str}{tag};"
+                  try:
+                      parsed = pglast.parse_plpgsql(parse_target)
+                  except pglast.Error as exc:
+                      errors.append(f"{path}:{outer_start}: PL/pgSQL syntax error: {exc}")
+                      return
+
+                  def walk_plpgsql(obj):
+                      if isinstance(obj, list):
+                          for item in obj:
+                              walk_plpgsql(item)
+                      elif isinstance(obj, dict):
+                          if "PLpgSQL_stmt_execsql" in obj:
+                              st = obj["PLpgSQL_stmt_execsql"]
+                              query = ((st.get("sqlstmt") or {}).get("PLpgSQL_expr") or {}).get("query", "")
+                              lineno = st.get("lineno")
+                              check_plpgsql_sql(query, lineno)
+                          if "PLpgSQL_stmt_dynexecute" in obj:
+                              st = obj["PLpgSQL_stmt_dynexecute"]
+                              expr = ((st.get("query") or {}).get("PLpgSQL_expr") or {}).get("query", "")
+                              lineno = st.get("lineno")
+                              check_plpgsql_dynexec(expr, lineno)
+                          for v in obj.values():
+                              walk_plpgsql(v)
+
+                  def is_body_line_exempt(lineno):
+                      if outer_allowed:
+                          return True, "allow-destructive=true" if allow_destructive else "allowlisted on enclosing statement"
+                      if isinstance(lineno, int) and lineno in body_allow_lines:
+                          return True, "allowlisted inline"
+                      return False, ""
+
+                  def check_plpgsql_sql(query, lineno):
+                      if not query or not query.strip():
+                          return
+                      try:
+                          q_stmts = pglast.parse_sql(query)
+                      except pglast.Error as exc:
+                          # libpg_query's PLpgSQL_expr.query omits SELECT/INSERT INTO targets,
+                          # so parse errors here indicate malformed SQL or unsupported syntax.
+                          warnings.append(f"{path}:{outer_start}: could not AST-parse PL/pgSQL SQL statement (line +{lineno or '?'}): {exc}")
+                          return
+                      exempt, reason = is_body_line_exempt(lineno)
+                      report_line = outer_start + (lineno - 1) if isinstance(lineno, int) and lineno > 0 else outer_start
+                      for qrs in q_stmts:
+                          check_ast_node(qrs.stmt, path, report_line, report_line, exempt, reason)
+
+                  def check_plpgsql_dynexec(expr, lineno):
+                      if not expr or not expr.strip():
+                          return
+                      try:
+                          expr_stmts = pglast.parse_sql(f"SELECT {expr}")
+                      except pglast.Error:
+                          return
+                      if len(expr_stmts) != 1 or not isinstance(expr_stmts[0].stmt, ast.SelectStmt):
+                          return
+                      targets = expr_stmts[0].stmt.targetList or ()
+                      if len(targets) != 1:
+                          return
+                      val = getattr(targets[0], "val", None)
+                      if not isinstance(val, ast.A_Const) or not isinstance(val.val, ast.String):
+                          return
+                      dyn_sql = val.val.sval
+                      try:
+                          d_stmts = pglast.parse_sql(dyn_sql)
+                      except pglast.Error:
+                          return
+                      exempt, reason = is_body_line_exempt(lineno)
+                      report_line = outer_start + (lineno - 1) if isinstance(lineno, int) and lineno > 0 else outer_start
+                      for drs in d_stmts:
+                          check_ast_node(drs.stmt, path, report_line, report_line, exempt, reason)
+
+                  walk_plpgsql(parsed)
+                  return
+
+              warnings.append(f"{path}:{outer_start}: procedural body in language '{lang}' was not AST-scanned")
+
+          def walk_sql_body(obj, path, start_line, end_line, exempted, reason):
+              if isinstance(obj, ast.RawStmt):
+                  check_ast_node(obj.stmt, path, start_line, end_line, exempted, reason)
+              elif isinstance(obj, ast.Node):
+                  check_ast_node(obj, path, start_line, end_line, exempted, reason)
+              elif isinstance(obj, (tuple, list)):
+                  for item in obj:
+                      walk_sql_body(item, path, start_line, end_line, exempted, reason)
+
+          def check_ast_node(node, path, start_line, end_line, exempted, reason, outer_allow_lines=None, orig_stmt_sql=None):
+              if isinstance(node, ast.DropStmt):
+                  label = DROP_LABELS.get(node.removeType)
+                  if label:
+                      record_destructive(path, start_line, label, exempted, reason)
+              elif isinstance(node, ast.TruncateStmt):
+                  record_destructive(path, start_line, "TRUNCATE", exempted, reason)
+              elif isinstance(node, ast.AlterTableStmt):
+                  for cmd in node.cmds or ():
+                      if cmd.subtype == enums.AlterTableType.AT_DropColumn:
+                          record_destructive(path, start_line, "DROP COLUMN", exempted, reason)
+                      elif cmd.subtype == enums.AlterTableType.AT_DropConstraint:
+                          record_destructive(path, start_line, "DROP CONSTRAINT", exempted, reason)
+              elif isinstance(node, ast.CreateFunctionStmt):
+                  if node.sql_body is not None:
+                      walk_sql_body(node.sql_body, path, start_line, end_line, exempted, reason)
+                  lang = "sql"
+                  bodies = []
+                  for opt in node.options or ():
+                      if opt.defname == "language":
+                          val = def_elem_str(opt)
+                          if isinstance(val, str):
+                              lang = val.lower()
+                      elif opt.defname == "as":
+                          val = def_elem_str(opt)
+                          if isinstance(val, list) and val:
+                              bodies.append(val[0])
+                          elif isinstance(val, str):
+                              bodies.append(val)
+                  for body_str in bodies:
+                      inspect_procedural_body(body_str, lang, path, start_line, end_line, exempted, orig_stmt_sql=orig_stmt_sql)
+              elif isinstance(node, ast.DoStmt):
+                  lang = "plpgsql"
+                  bodies = []
+                  for arg in node.args or ():
+                      if arg.defname == "language":
+                          val = def_elem_str(arg)
+                          if isinstance(val, str):
+                              lang = val.lower()
+                      elif arg.defname == "as":
+                          val = def_elem_str(arg)
+                          if isinstance(val, str):
+                              bodies.append(val)
+                  for body_str in bodies:
+                      inspect_procedural_body(body_str, lang, path, start_line, end_line, exempted)
+
+          # 1-3: Structural, syntax, and transaction checks on every .sql file
+          name_re = re.compile(r"^(\d{14})_[a-z0-9_]+\.sql$")
+          seen_ts = {}
+          parsed_cache = {}
+
+          for fname in sql_files:
+              fpath = os.path.join(migrations_dir, fname)
+              m = name_re.match(fname)
+              if not m:
+                  errors.append(f"{fpath}: invalid filename (expected 14-digit timestamp + lowercase snake_case, e.g. 20260101120000_create_users.sql)")
+              else:
+                  ts = m.group(1)
+                  if ts in seen_ts:
+                      errors.append(f"{fpath}: duplicate timestamp prefix '{ts}' (also used by {seen_ts[ts]})")
+                  else:
+                      seen_ts[ts] = fpath
+
+              try:
+                  with open(fpath, "r", encoding="utf-8") as fh:
+                      content = fh.read()
+              except UnicodeDecodeError as exc:
+                  errors.append(f"{fpath}: invalid UTF-8 ({exc})")
+                  continue
+
+              if not content.strip():
+                  errors.append(f"{fpath}: migration file is empty")
+                  continue
+
+              try:
+                  stmts = pglast.parse_sql(content)
+              except pglast.Error as exc:
+                  errors.append(f"{fpath}: SQL syntax error: {exc}")
+                  continue
+
+              parsed_cache[fpath] = (content, stmts)
+
+              depth = 0
+              min_depth = 0
+              for rs in stmts:
+                  st = rs.stmt
+                  if isinstance(st, ast.TransactionStmt):
+                      if st.kind in TX_BEGIN_KINDS:
+                          depth += 1
+                      elif st.kind in TX_END_KINDS:
+                          depth -= 1
+                          if depth < min_depth:
+                              min_depth = depth
+                          # COMMIT/ROLLBACK AND CHAIN immediately opens a new transaction
+                          if getattr(st, "chain", False):
+                              depth += 1
+              if depth != 0 or min_depth < 0:
+                  errors.append(f"{fpath}: unbalanced transaction statements (final depth={depth}, min depth={min_depth})")
+
+          # 5: AST-based destructive DDL scan on added/modified/copied migrations
+          for path in scan_targets:
+              cached = parsed_cache.get(path)
+              if cached is None:
+                  continue
+              content, stmts = cached
+              raw_bytes = content.encode("utf-8")
+              starts = byte_line_starts(raw_bytes)
+              non_comment_toks, top_allow_lines, code_lines = scan_sql_metadata(content)
+
+              for rs in stmts:
+                  start_off = max(0, rs.stmt_location or 0)
+                  end_off = start_off + rs.stmt_len if (rs.stmt_len or 0) > 0 else len(raw_bytes)
+                  stmt_sql = raw_bytes[start_off:end_off].decode("utf-8", errors="replace")
+                  start_line, end_line, inline_ok = statement_span_and_exempt(
+                      starts, start_off, end_off, non_comment_toks, top_allow_lines, code_lines
+                  )
+                  exempted = allow_destructive or inline_ok
+                  reason = "allowlisted inline" if inline_ok else "allow-destructive=true"
+                  check_ast_node(rs.stmt, path, start_line, end_line, exempted, reason, top_allow_lines, orig_stmt_sql=stmt_sql)
+
+          for w in warnings:
+              print(f"::warning::{w}")
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print(f"Checked {len(sql_files)} migration(s) ({len(scan_targets)} changed) — passed.")
+          PY

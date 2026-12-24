@@ -88,17 +88,27 @@ constraint, not a general pattern.
 
 ## What's here
 
-- `ci-checks.yml` — typecheck, lint, `npm audit --audit-level=high`. Takes a
-  `node-version` input (default `22`) — pins Node explicitly rather than
-  relying on whatever the runner image happens to preinstall. Also takes
-  `audit-allowlist` (default `""`, opt-in): a comma-separated list of GHSA
-  ids to tolerate in the audit gate, for the case where `npm audit` starts
-  failing a previously-clean lockfile because a new advisory published
-  against an existing dependency has no available fix (see the workflow's
-  own header comment for the full reasoning and a real worked example).
-  Every advisory not explicitly listed still fails the build exactly as
-  before — this never relaxes the gate for anything else, and the step logs
-  which allowlisted advisories it actually used on each run.
+- `ci-checks.yml` — typecheck, lint, high/critical dependency audit, plus
+  opt-in PR-time `test-command` and `build-command`. Supports both `npm`
+  (default, with `cache: npm` and pinned `npm@11.19.1`) and `pnpm` (via
+  `package-manager: pnpm` and optional `pnpm-version`). Script names are
+  configurable via `typecheck-script` / `lint-script`, and `run-lint`
+  (default `true`) allows repos without an ESLint script to opt out.
+  Takes `node-version` (default `22`) and `audit-allowlist` (default `""`,
+  opt-in comma-separated GHSA ids; stale entries emit `::warning::`
+  annotations).
+- `ci-python.yml` — Python quality gate (`ruff check`, `pytest`, `pip-audit`)
+  with `pip` caching, configurable `working-directory` and
+  `requirements-file`, non-secret `test-env` vars passed strictly to pytest,
+  and optional `pip-audit-ignore` IDs.
+- `supabase-migration-check.yml` — PR-time Supabase SQL migration validation
+  powered by PostgreSQL's real parser via hash-pinned `pglast` (`libpg_query`):
+  enforces `14-digit-timestamp_snake_case.sql` naming, unique timestamps,
+  non-empty valid UTF-8, symlink rejection, PostgreSQL syntax parsing, balanced
+  top-level transactions, immutability of pre-existing migrations on PRs, and
+  AST-based destructive DDL guards (including `sql_body`, SQL/PLpgSQL `DO` and
+  function bodies, and static `EXECUTE '...'`) unless marked by a real SQL
+  comment `-- migration-check:allow-destructive` (or `allow-destructive: true`).
 - `ci-lint-workflows.yml` — actionlint + shellcheck on the calling repo's
   own workflow files.
 - `secret-scan.yml` — gitleaks, pinned binary install (not the marketplace
@@ -136,7 +146,11 @@ constraint, not a general pattern.
   `--build-arg`s, e.g. for `NEXT_PUBLIC_*` values that must be baked in),
   `extra-env-vars` (plain `--set-env-vars` beyond `NEXT_PUBLIC_ENV`/`DD_ENV`),
   a Datadog deploy-event ping, a Cloudflare cache purge, a post-deploy
-  Cloud Run log audit for DB errors, and Mission Control evidence emission
+  Cloud Run log audit for DB errors, pinned-binary Trivy container image
+  scanning before push (`enable-image-scan`, default `false` while existing
+  ventures are brought up to spec before flipping to default-on; configurable
+  `image-scan-severity`, `image-scan-ignore-unfixed`, and `trivy-version`),
+  and Mission Control evidence emission
   (POSTs the smoke-test result as JSON if `MISSION_CONTROL_URL` is set, and
   always uploads it as a build artifact). These were generalized out of
   LiveSimpli/simpli's own build-deploy.yml when simpli migrated onto this

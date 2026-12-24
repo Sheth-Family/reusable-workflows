@@ -1,11 +1,16 @@
 name: CI — Type check, Lint, Audit (reusable)
 
 # Merge-blocking quality gates:
-#   typecheck — tsc --noEmit (catches TS errors the build can silently skip)
-#   lint       — eslint . (ESLint with Next.js rules)
-#   audit      — npm audit --audit-level=high (flags high/critical vulns; Dependabot covers the rest)
+#   typecheck — npm/pnpm run <typecheck-script> (default: typecheck)
+#   lint       — npm/pnpm run <lint-script> (default: lint; opt-out via run-lint: false)
+#   audit      — npm/pnpm audit --audit-level=high (flags high/critical vulns; Dependabot covers the rest)
 #
-# No continue-on-error — all three must pass to merge.
+# Optional PR-time gates:
+#   test-command  — optional shell command run after lint
+#   build-command — optional shell command run after tests
+#
+# Supports both npm (default) and pnpm via package-manager input.
+# No continue-on-error — enabled checks must pass to merge.
 #
 # audit-allowlist (opt-in, empty by default — see that input's own
 # description): npm audit checks live against the registry every run, so a
@@ -57,6 +62,41 @@ on:
         required: false
         type: string
         default: "22"
+      package-manager:
+        description: "Package manager to use: 'npm' (default) or 'pnpm'."
+        required: false
+        type: string
+        default: "npm"
+      pnpm-version:
+        description: "Optional pnpm version override when package-manager is 'pnpm'. Empty lets pnpm/action-setup read packageManager from package.json."
+        required: false
+        type: string
+        default: ""
+      typecheck-script:
+        description: "package.json script name for typechecking (default: 'typecheck')."
+        required: false
+        type: string
+        default: "typecheck"
+      lint-script:
+        description: "package.json script name for linting (default: 'lint')."
+        required: false
+        type: string
+        default: "lint"
+      run-lint:
+        description: "Run the lint script (default: true). Set false only if a repo has no JS/TS lint script."
+        required: false
+        type: boolean
+        default: true
+      test-command:
+        description: "Optional PR-time shell command to run tests (e.g. 'npm test'). Empty = skipped."
+        required: false
+        type: string
+        default: ""
+      build-command:
+        description: "Optional PR-time shell command to run a build (e.g. 'npm run build'). Empty = skipped."
+        required: false
+        type: string
+        default: ""
       audit-allowlist:
         description: >-
           Comma-separated GHSA ids (e.g. "GHSA-xxxx-xxxx-xxxx,GHSA-yyyy-yyyy-yyyy")
@@ -81,17 +121,49 @@ jobs:
     timeout-minutes: 15
 
     steps:
+      - name: Validate inputs
+        env:
+          PM: ${{ inputs.package-manager }}
+          TYPECHECK_SCRIPT: ${{ inputs.typecheck-script }}
+          LINT_SCRIPT: ${{ inputs.lint-script }}
+          RUN_LINT: ${{ inputs.run-lint }}
+        run: |
+          set -euo pipefail
+          if [ "$PM" != "npm" ] && [ "$PM" != "pnpm" ]; then
+            echo "::error::Invalid package-manager '$PM' — expected 'npm' or 'pnpm'."
+            exit 1
+          fi
+          if ! [[ "$TYPECHECK_SCRIPT" =~ ^[A-Za-z0-9][A-Za-z0-9:._-]*$ ]]; then
+            echo "::error::Invalid typecheck-script '$TYPECHECK_SCRIPT'."
+            exit 1
+          fi
+          if [ "$RUN_LINT" = "true" ] && ! [[ "$LINT_SCRIPT" =~ ^[A-Za-z0-9][A-Za-z0-9:._-]*$ ]]; then
+            echo "::error::Invalid lint-script '$LINT_SCRIPT'."
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Set up pnpm (pinned version)
+        if: inputs.package-manager == 'pnpm' && inputs.pnpm-version != ''
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ inputs.pnpm-version }}
+
+      - name: Set up pnpm (from package.json)
+        if: inputs.package-manager == 'pnpm' && inputs.pnpm-version == ''
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ inputs.node-version }}
-          cache: npm
+          cache: ${{ inputs.package-manager }}
 
       - name: Upgrade npm
+        if: inputs.package-manager == 'npm'
         run: |
           # npm@11.19.1 requires Node ^20.17.0 || >=22.9.0. A caller on an
           # older node-version would otherwise get a NEW failure from this
@@ -111,31 +183,68 @@ jobs:
           fi
 
       - name: Install dependencies
-        run: npm ci
+        env:
+          PM: ${{ inputs.package-manager }}
+        run: |
+          set -euo pipefail
+          if [ "$PM" = "pnpm" ]; then
+            pnpm install --frozen-lockfile
+          else
+            npm ci
+          fi
 
       - name: TypeScript typecheck
-        run: npm run typecheck
+        env:
+          PM: ${{ inputs.package-manager }}
+          TYPECHECK_SCRIPT: ${{ inputs.typecheck-script }}
+        run: |
+          set -euo pipefail
+          "$PM" run "$TYPECHECK_SCRIPT"
 
       - name: ESLint
-        run: npm run lint
+        if: inputs.run-lint
+        env:
+          PM: ${{ inputs.package-manager }}
+          LINT_SCRIPT: ${{ inputs.lint-script }}
+        run: |
+          set -euo pipefail
+          "$PM" run "$LINT_SCRIPT"
+
+      - name: Run tests
+        if: inputs.test-command != ''
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: |
+          set -euo pipefail
+          bash -euo pipefail -c "$TEST_COMMAND"
+
+      - name: Run build
+        if: inputs.build-command != ''
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: |
+          set -euo pipefail
+          bash -euo pipefail -c "$BUILD_COMMAND"
 
       - name: Dependency audit (high and critical)
         env:
+          PM: ${{ inputs.package-manager }}
           AUDIT_ALLOWLIST: ${{ inputs.audit-allowlist }}
         run: |
           set -euo pipefail
-          REPORT=$(npm audit --audit-level=high --json || true)
+          PM="${PM:-npm}"
+          REPORT=$("$PM" audit --audit-level=high --json || true)
           if [ -z "$REPORT" ]; then
-            echo "::error::npm audit produced empty output — failing closed."
+            echo "::error::$PM audit produced empty output — failing closed."
             exit 1
           fi
           if ! echo "$REPORT" | jq -e '(has("error") | not) and ((.metadata.vulnerabilities? // null) | (type == "object") and (.high | type == "number") and (.critical | type == "number"))' >/dev/null; then
-            echo "::error::npm audit returned an error or unexpected JSON payload — failing closed."
+            echo "::error::$PM audit returned an error or unexpected JSON payload — failing closed."
             echo "$REPORT" | head -c 1000
             exit 1
           fi
           HIGH_OR_CRITICAL=$(echo "$REPORT" | jq -r '.metadata.vulnerabilities.high + .metadata.vulnerabilities.critical')
-          ALLOWED=$(printf '%s\n' "$AUDIT_ALLOWLIST" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | sed '/^$/d' | sort -u)
+          ALLOWED=$(printf '%s\n' "$AUDIT_ALLOWLIST" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sed '/^$/d' | sort -u)
 
           if [ "$HIGH_OR_CRITICAL" = "0" ]; then
             if [ -n "$ALLOWED" ]; then
@@ -153,16 +262,14 @@ jobs:
           if [ -n "$NON_GHSA" ]; then
             echo "::error::High/critical vulnerabilities without a GHSA advisory URL cannot be allowlisted — failing closed:"
             echo "$NON_GHSA" | awk '{print "  - " $0}'
-            npm audit --audit-level=high || true
+            "$PM" audit --audit-level=high || true
             exit 1
           fi
 
           # Every distinct GHSA advisory id present anywhere in the report
-          # at high/critical severity — recursive descent rather than just
-          # the top-level entries, since a transitive package's own entry
-          # only references its root cause by name (`via: ["fast-glob"]`),
-          # not the advisory object itself; the advisory's `url` field
-          # always appears on whichever package is the actual root cause.
+          # at high/critical severity — recursive descent handles both npm
+          # (root-cause advisory objects in vulnerabilities.*.via[]) and pnpm
+          # (top-level .advisories.<id> objects).
           FOUND=$(echo "$REPORT" | jq -r '
             [.. | objects | select(.severity == "high" or .severity == "critical") | .url? // empty]
             | map(select(startswith("https://github.com/advisories/")))
@@ -170,8 +277,8 @@ jobs:
             | unique | .[]
           ' | sort -u)
           if [ -z "$FOUND" ]; then
-            echo "::error::npm audit reported $HIGH_OR_CRITICAL high/critical vulnerabilities, but no GHSA IDs could be extracted — failing closed."
-            npm audit --audit-level=high || true
+            echo "::error::$PM audit reported $HIGH_OR_CRITICAL high/critical vulnerabilities, but no GHSA IDs could be extracted — failing closed."
+            "$PM" audit --audit-level=high || true
             exit 1
           fi
           UNALLOWED=$(comm -23 <(printf '%s\n' "$FOUND") <(printf '%s\n' "$ALLOWED"))
@@ -193,7 +300,7 @@ jobs:
             echo "::error::High/critical vulnerabilities found that are NOT on audit-allowlist:"
             echo "$UNALLOWED" | awk '{print "  - " $0}'
             echo ""
-            npm audit --audit-level=high || true
+            "$PM" audit --audit-level=high || true
             exit 1
           fi
 
