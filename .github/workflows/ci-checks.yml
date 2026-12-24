@@ -68,7 +68,7 @@ on:
         type: string
         default: "npm"
       pnpm-version:
-        description: "Optional pnpm version override when package-manager is 'pnpm'. Empty lets pnpm/action-setup read packageManager from package.json."
+        description: "Optional pnpm version override when package-manager is 'pnpm'. Empty uses Corepack to read packageManager from package.json."
         required: false
         type: string
         default: ""
@@ -146,21 +146,39 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up pnpm (pinned version)
-        if: inputs.package-manager == 'pnpm' && inputs.pnpm-version != ''
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: ${{ inputs.pnpm-version }}
-
-      - name: Set up pnpm (from package.json)
-        if: inputs.package-manager == 'pnpm' && inputs.pnpm-version == ''
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-
-      - name: Set up Node
+      - name: Set up Node (npm)
+        if: inputs.package-manager == 'npm'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ inputs.node-version }}
-          cache: ${{ inputs.package-manager }}
+          cache: npm
+
+      - name: Set up Node (pnpm)
+        if: inputs.package-manager == 'pnpm'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Set up pnpm
+        if: inputs.package-manager == 'pnpm'
+        env:
+          PNPM_VERSION: ${{ inputs.pnpm-version }}
+        run: |
+          set -euo pipefail
+          # Avoid third-party pnpm/action-setup so orgs restricting Actions to
+          # actions/* / Sheth-Family/* / google-github-actions/* / docker/* /
+          # hashicorp/* do not reject this workflow at startup.
+          if [ -n "$PNPM_VERSION" ]; then
+            if ! [[ "$PNPM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?$ ]]; then
+              echo "::error::Invalid pnpm-version '$PNPM_VERSION' — expected semver."
+              exit 1
+            fi
+            npm install -g "pnpm@${PNPM_VERSION}"
+          else
+            corepack enable
+            corepack prepare --activate
+          fi
+          pnpm --version
 
       - name: Upgrade npm
         if: inputs.package-manager == 'npm'
