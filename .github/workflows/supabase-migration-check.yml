@@ -85,17 +85,30 @@ jobs:
               print(f"::error::Invalid migrations-dir '{migrations_dir}' — expected a safe relative path.")
               sys.exit(1)
 
+          # Reject symlinks in any prefix of migrations_dir (fail closed)
+          prefix_parts = migrations_dir.split("/")
+          for idx in range(1, len(prefix_parts) + 1):
+              prefix = "/".join(prefix_parts[:idx])
+              if os.path.islink(prefix):
+                  print(f"::error::{prefix}: symlinks are not permitted in migrations directory path.")
+                  sys.exit(1)
+
+          errors = []
+          warnings = []
+
           if not os.path.isdir(migrations_dir):
               print(f"::notice::Migrations directory '{migrations_dir}' not found.")
               sql_files = []
           else:
-              sql_files = sorted(
-                  f for f in os.listdir(migrations_dir)
-                  if f.endswith(".sql") and os.path.isfile(os.path.join(migrations_dir, f))
-              )
-
-          errors = []
-          warnings = []
+              sql_files = []
+              for f in sorted(os.listdir(migrations_dir)):
+                  if not f.endswith(".sql"):
+                      continue
+                  fpath = os.path.join(migrations_dir, f)
+                  if os.path.islink(fpath):
+                      errors.append(f"{fpath}: symlinks are not permitted in migrations directory")
+                  elif os.path.isfile(fpath):
+                      sql_files.append(f)
 
           # Determine changed files first so PR deletion/empty-dir bypasses are caught
           def git_out(args):
@@ -112,14 +125,21 @@ jobs:
           if base_ref:
               diff_spec = f"origin/{base_ref}...HEAD"
               # --no-renames ensures renames emit D (old) + A (new) so both
-              # immutability and destructive DDL checks fire cleanly.
-              mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=MD", diff_spec, "--", migrations_dir])
+              # immutability and destructive DDL checks fire cleanly. Include T
+              # so replacing a migration with a symlink is caught as well.
+              mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=MDT", diff_spec, "--", migrations_dir])
               modified_or_deleted = [p for p in mod_out.splitlines() if p.endswith(".sql")]
-              add_mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=AMC", diff_spec, "--", migrations_dir])
-              scan_targets = [p for p in add_mod_out.splitlines() if p.endswith(".sql") and os.path.isfile(p)]
+              add_mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=AMCT", diff_spec, "--", migrations_dir])
+              scan_targets = [
+                  p for p in add_mod_out.splitlines()
+                  if p.endswith(".sql") and os.path.isfile(p) and not os.path.islink(p)
+              ]
           elif git_ok(["rev-parse", "--verify", "HEAD~1"]):
-              add_mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=AMC", "HEAD~1..HEAD", "--", migrations_dir])
-              scan_targets = [p for p in add_mod_out.splitlines() if p.endswith(".sql") and os.path.isfile(p)]
+              add_mod_out = git_out(["diff", "--no-renames", "--name-only", "--diff-filter=AMCT", "HEAD~1..HEAD", "--", migrations_dir])
+              scan_targets = [
+                  p for p in add_mod_out.splitlines()
+                  if p.endswith(".sql") and os.path.isfile(p) and not os.path.islink(p)
+              ]
 
           # 4: Immutability check on PRs (runs even when directory is now empty/removed)
           for path in modified_or_deleted:
@@ -150,6 +170,10 @@ jobs:
           )
           commit_re = re.compile(r"(?:^|;)\s*(?:COMMIT|END)(?:\s+(?:WORK|TRANSACTION))?\s*;", re.IGNORECASE)
           dollar_tag_re = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$")
+          proc_body_re = re.compile(
+              r"(?:^|[\s;)])(?:DO(?:\s+LANGUAGE(?:\s+(?:[A-Za-z_][A-Za-z0-9_]*|\"[^\"]+\"))?)?|AS)\s*$",
+              re.IGNORECASE,
+          )
           destructive_patterns = [
               ("DROP TABLE", re.compile(r"\bDROP\s+TABLE\b", re.IGNORECASE)),
               ("DROP COLUMN", re.compile(r"\bDROP\s+COLUMN\b", re.IGNORECASE)),
@@ -295,10 +319,14 @@ jobs:
                   # Cannot start immediately after an identifier char (a$b$ is an identifier).
                   # Always honor its closing boundary so apostrophes or comment
                   # markers inside $$...$$ cannot swallow subsequent top-level SQL.
+                  # Only recursively scan bodies in procedural contexts (DO / AS);
+                  # ordinary dollar-quoted data literals are masked without
+                  # collecting exemption comments.
                   if ch == "$" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] in ("_", "$"))):
                       m = dollar_tag_re.match(text, i)
                       if m:
                           tag = m.group(0)
+                          start_line = line
                           end = text.find(tag, m.end())
                           if end == -1:
                               inner = text[m.end():]
@@ -308,20 +336,28 @@ jobs:
                               inner = text[m.end():end]
                               close_len = len(tag)
                               i = end + close_len
-                          if mask_dollar_quotes:
-                              newlines = inner.count("\n")
+                          newlines = inner.count("\n")
+                          end_line = start_line + newlines
+                          is_proc_body = (not mask_dollar_quotes) and bool(proc_body_re.search("".join(out)))
+                          if not is_proc_body:
                               out.append("\n" * newlines if newlines else " ")
                           else:
                               inner_clean, inner_allows = lex_sql(
                                   inner,
                                   mask_dollar_quotes=False,
-                                  line_offset=line_offset + line - 1,
+                                  line_offset=line_offset + start_line - 1,
                               )
-                              allow_lines.update(inner_allows)
+                              # Only merge strictly interior exemption lines so a comment
+                              # inside the body on the opening/closing $$ line cannot
+                              # exempt top-level SQL on that same line.
+                              allow_lines.update(
+                                  ln for ln in inner_allows
+                                  if (line_offset + start_line) < ln < (line_offset + end_line)
+                              )
                               out.append(" " * len(tag))
                               out.append(inner_clean)
                               out.append(" " * close_len)
-                          line += inner.count("\n")
+                          line = end_line
                           continue
 
                   if ch == "\n":

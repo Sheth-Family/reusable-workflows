@@ -382,6 +382,64 @@ SQL
 git -C "$R32" add . && git -C "$R32" commit -q -m "truncate in do block"
 run_check "truncate-do-block-blocked" "$R32" 1 "destructive DDL detected (TRUNCATE)"
 
+# 33. Dollar-quoted data literal containing DDL text passes (not executable)
+R33="${TMP_DIR}/r33"
+init_repo "$R33"
+cat > "$R33/supabase/migrations/20260102000000_dollar_data_literal.sql" <<'SQL'
+INSERT INTO messages (body) VALUES ($$DROP TABLE users;$$);
+SQL
+git -C "$R33" add . && git -C "$R33" commit -q -m "dollar data literal"
+run_check "dollar-quote-data-literal-passes" "$R33" 0 "passed."
+
+# 34. Exemption comment inside dollar-quoted data literal cannot exempt top-level DDL
+R34="${TMP_DIR}/r34"
+init_repo "$R34"
+cat > "$R34/supabase/migrations/20260102000000_dollar_comment_inject.sql" <<'SQL'
+SELECT $$-- migration-check:allow-destructive$$; DROP TABLE users;
+SQL
+git -C "$R34" add . && git -C "$R34" commit -q -m "dollar allow comment inject"
+run_check "dollar-quote-allow-comment-injection-blocked" "$R34" 1 "destructive DDL detected (DROP TABLE)"
+
+# 35. In-body exemption comment on same line as opening/closing $$ cannot exempt top-level DDL
+R35="${TMP_DIR}/r35"
+init_repo "$R35"
+cat > "$R35/supabase/migrations/20260102000000_proc_single_line_escape.sql" <<'SQL'
+DO $$ -- migration-check:allow-destructive $$; DROP TABLE users;
+SQL
+git -C "$R35" add . && git -C "$R35" commit -q -m "proc body single line comment"
+run_check "proc-body-single-line-comment-no-escape" "$R35" 1 "destructive DDL detected (DROP TABLE)"
+
+# 36. Multi-line procedural body inline exemption works on strictly interior lines
+R36="${TMP_DIR}/r36"
+init_repo "$R36"
+cat > "$R36/supabase/migrations/20260102000000_proc_multiline_allow.sql" <<'SQL'
+DO $$
+BEGIN
+  TRUNCATE TABLE tmp_cache; -- migration-check:allow-destructive
+END;
+$$;
+SQL
+git -C "$R36" add . && git -C "$R36" commit -q -m "proc body multiline allow"
+run_check "proc-body-multiline-allow-works" "$R36" 0 "::warning::"
+
+# 37. Replacing an existing migration with a symlink is blocked (diff filter T + symlink check)
+R37="${TMP_DIR}/r37"
+init_repo "$R37"
+echo "DROP TABLE users;" > "$R37/payload.sql"
+rm "$R37/supabase/migrations/20260101000000_init.sql"
+ln -s "../../payload.sql" "$R37/supabase/migrations/20260101000000_init.sql"
+git -C "$R37" add -A && git -C "$R37" commit -q -m "replace migration with symlink"
+run_check "symlink-replace-existing-blocked" "$R37" 1 "symlinks are not permitted"
+run_check "symlink-replace-immutability-blocked" "$R37" 1 "pre-existing migration modified or deleted"
+
+# 38. Adding a new migration as a symlink is blocked
+R38="${TMP_DIR}/r38"
+init_repo "$R38"
+echo "DROP TABLE users;" > "$R38/payload.sql"
+ln -s "../../payload.sql" "$R38/supabase/migrations/20260102000000_link.sql"
+git -C "$R38" add -A && git -C "$R38" commit -q -m "add symlink migration"
+run_check "symlink-new-migration-blocked" "$R38" 1 "symlinks are not permitted"
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 if [ "$FAIL" -ne 0 ]; then
