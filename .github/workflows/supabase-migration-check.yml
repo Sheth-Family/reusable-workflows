@@ -1,15 +1,22 @@
 name: Supabase Migration Check (reusable)
 
-# Validates Supabase SQL migrations at PR time (before they ever hit db push):
+# Validates Supabase SQL migrations at PR time (before they ever hit db push)
+# using PostgreSQL's real parser via hash-pinned pglast (libpg_query):
 #   1. Naming format: 14-digit timestamp prefix + lowercase snake_case slug.
 #   2. Uniqueness: no duplicate 14-digit timestamp prefixes.
-#   3. Integrity: non-empty valid UTF-8 SQL, balanced BEGIN/COMMIT if used.
-#   4. Immutability (on PRs): refuses modifications/deletions of existing
-#      migrations unless allow-modify-existing is true.
-#   5. Destructive DDL guard: flags DROP TABLE/COLUMN/SCHEMA/VIEW/
-#      MATERIALIZED VIEW, TRUNCATE, and ALTER TABLE ... DROP CONSTRAINT in
-#      added/modified migrations unless the line carries
-#      `-- migration-check:allow-destructive` or allow-destructive is true.
+#   3. Integrity & syntax: non-empty valid UTF-8 SQL, symlink rejection,
+#      real PostgreSQL syntax parsing, and balanced top-level transactions
+#      (ignoring BEGIN ATOMIC / PL/pgSQL blocks automatically).
+#   4. Immutability (on PRs): refuses modifications, deletions, renames, or
+#      type-changes (symlinks) of pre-existing migrations unless
+#      allow-modify-existing is true.
+#   5. Destructive DDL guard (AST-based): inspects DropStmt (TABLE, SCHEMA,
+#      VIEW, MATERIALIZED VIEW), TruncateStmt, AlterTableStmt (AT_DropColumn,
+#      AT_DropConstraint), SQL-standard function bodies (sql_body), SQL/PLpgSQL
+#      DO and function bodies (including single-quoted, E'...', and dollar-quoted
+#      strings), and static PL/pgSQL EXECUTE '...' statements. Flags unless an
+#      actual SQL comment carries `migration-check:allow-destructive` or
+#      allow-destructive is true.
 
 on:
   workflow_call:
@@ -44,6 +51,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned pglast
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/pglast-venv
+          # pglast 8.9 (libpg_query) has zero runtime dependencies.
+          # Hash-pinned cp312 wheels for linux x86_64, linux aarch64, and macOS arm64.
+          cat > /tmp/pglast-requirements.txt <<'REQ'
+          pglast==8.9 \
+            --hash=sha256:8e77490a0d9f589c35c7bd25318ed95ccb3c93aef5d362a5b82890f63284d440 \
+            --hash=sha256:93be5cfea643e1fc40a7e0b2b98ed1d430fe6345e2a37d7c173e5d140a13f099 \
+            --hash=sha256:42d951836469d9b521a35dec809dbfb368f4611b391b2cc845803d3f7b9edd7e
+          REQ
+          /tmp/pglast-venv/bin/pip install --quiet --no-deps --only-binary=:all: --require-hashes -r /tmp/pglast-requirements.txt
+
       - name: Check migrations
         id: check
         env:
@@ -66,8 +92,10 @@ jobs:
             fi
           fi
 
-          python3 - <<'PY'
+          "${PGLAST_PYTHON:-/tmp/pglast-venv/bin/python}" - <<'PY'
           import bisect, os, re, subprocess, sys
+          import pglast
+          from pglast import ast, enums, parser
 
           migrations_dir = os.environ["MIGRATIONS_DIR"].strip()
           allow_destructive = os.environ.get("ALLOW_DESTRUCTIVE", "false").lower() == "true"
@@ -110,7 +138,7 @@ jobs:
                   elif os.path.isfile(fpath):
                       sql_files.append(f)
 
-          # Determine changed files first so PR deletion/empty-dir bypasses are caught
+          # Determine changed files first so PR deletion/empty-dir/symlink bypasses are caught
           def git_out(args):
               res = subprocess.run(["git"] + args, capture_output=True, text=True)
               if res.returncode != 0:
@@ -159,251 +187,257 @@ jobs:
               print(f"::notice::No .sql files found in '{migrations_dir}' — skipping structural checks.")
               sys.exit(0)
 
-          name_re = re.compile(r"^(\d{14})_[a-z0-9_]+\.sql$")
-          seen_ts = {}
-          begin_re = re.compile(
-              r"(?:^|;)\s*(?:BEGIN(?:\s+(?:WORK|TRANSACTION))?|START\s+TRANSACTION)"
-              r"(?:(?:\s+|\s*,\s*)(?:ISOLATION\s+LEVEL\s+(?:SERIALIZABLE|REPEATABLE\s+READ|READ\s+COMMITTED|READ\s+UNCOMMITTED)"
-              r"|READ\s+(?:WRITE|ONLY)|(?:NOT\s+)?DEFERRABLE))*"
-              r"\s*;",
-              re.IGNORECASE,
-          )
-          commit_re = re.compile(r"(?:^|;)\s*(?:COMMIT|END)(?:\s+(?:WORK|TRANSACTION))?\s*;", re.IGNORECASE)
-          dollar_tag_re = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$")
-          proc_body_re = re.compile(
-              r"(?:^|[\s;)])(?:DO(?:\s+LANGUAGE(?:\s+(?:[A-Za-z_][A-Za-z0-9_]*|\"[^\"]+\"))?)?|AS)\s*$",
-              re.IGNORECASE,
-          )
-          destructive_patterns = [
-              ("DROP TABLE", re.compile(r"\bDROP\s+TABLE\b", re.IGNORECASE)),
-              ("DROP COLUMN", re.compile(r"\bDROP\s+COLUMN\b", re.IGNORECASE)),
-              (
-                  "TRUNCATE",
-                  re.compile(
-                      r"(?:^|;|\b(?:BEGIN|THEN|ELSE|ELSIF|LOOP)\b)\s*(TRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?(?:\"[^\"]+\"|[A-Za-z_][A-Za-z0-9_$]*))",
-                      re.IGNORECASE,
-                  ),
-              ),
-              ("DROP SCHEMA", re.compile(r"\bDROP\s+SCHEMA\b", re.IGNORECASE)),
-              ("DROP MATERIALIZED VIEW", re.compile(r"\bDROP\s+MATERIALIZED\s+VIEW\b", re.IGNORECASE)),
-              ("DROP VIEW", re.compile(r"\bDROP\s+VIEW\b", re.IGNORECASE)),
-              ("DROP CONSTRAINT", re.compile(r"\bDROP\s+CONSTRAINT\b", re.IGNORECASE)),
-          ]
-          alter_table_header_re = re.compile(
-              r"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:\"[^\"]+\"|[A-Za-z0-9_$]+)(?:\.(?:\"[^\"]+\"|[A-Za-z0-9_$]+))?(?:\s*\*)?\s+",
-              re.IGNORECASE,
-          )
-          drop_shorthand_re = re.compile(
-              r"^DROP\s+(?!COLUMN\b|CONSTRAINT\b|DEFAULT\b|NOT\s+NULL\b|IDENTITY\b|EXPRESSION\b)(?:IF\s+EXISTS\s+)?(?:\"[^\"]+\"|[A-Za-z_][A-Za-z0-9_$]*)",
-              re.IGNORECASE,
-          )
+          ALLOW_MARKER = b"migration-check:allow-destructive"
 
-          def lex_sql(text, mask_dollar_quotes=False, line_offset=0):
-              """Single-pass SQL lexer preserving line numbers and dollar-quote boundaries.
+          DROP_LABELS = {
+              enums.ObjectType.OBJECT_TABLE: "DROP TABLE",
+              enums.ObjectType.OBJECT_SCHEMA: "DROP SCHEMA",
+              enums.ObjectType.OBJECT_VIEW: "DROP VIEW",
+              enums.ObjectType.OBJECT_MATVIEW: "DROP MATERIALIZED VIEW",
+          }
 
-              Returns (sanitized_sql, allow_lines) where allow_lines is the set
-              of 1-based line numbers containing a real comment with
-              'migration-check:allow-destructive'.
-              """
-              n = len(text)
-              i = 0
-              line = 1
-              out = []
-              allow_lines = set()
+          TX_BEGIN_KINDS = {
+              enums.TransactionStmtKind.TRANS_STMT_BEGIN,
+              enums.TransactionStmtKind.TRANS_STMT_START,
+          }
+          TX_END_KINDS = {
+              enums.TransactionStmtKind.TRANS_STMT_COMMIT,
+              enums.TransactionStmtKind.TRANS_STMT_ROLLBACK,
+          }
 
-              while i < n:
-                  ch = text[i]
-                  nxt = text[i + 1] if i + 1 < n else ""
-
-                  # Line comment: -- ... \n (or EOF)
-                  if ch == "-" and nxt == "-":
-                      end = text.find("\n", i)
-                      if end == -1:
-                          comment = text[i:]
-                          i = n
-                      else:
-                          comment = text[i:end]
-                          i = end
-                      if "migration-check:allow-destructive" in comment:
-                          allow_lines.add(line_offset + line)
-                      continue
-
-                  # Nested block comment: /* ... /* ... */ ... */ (PostgreSQL supports nesting)
-                  if ch == "/" and nxt == "*":
-                      start_i = i
-                      start_line = line
-                      depth = 1
-                      i += 2
-                      nl = 0
-                      while i < n and depth > 0:
-                          if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
-                              depth += 1
-                              i += 2
-                          elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
-                              depth -= 1
-                              i += 2
-                          elif text[i] == "\n":
-                              nl += 1
-                              i += 1
-                          else:
-                              i += 1
-                      comment = text[start_i:i]
-                      if "migration-check:allow-destructive" in comment:
-                          for offset in range(len(comment)):
-                              if comment[offset:].startswith("migration-check:allow-destructive"):
-                                  allow_lines.add(line_offset + start_line + comment[:offset].count("\n"))
-                      out.append("\n" * nl if nl else " ")
-                      line += nl
-                      continue
-
-                  # Quoted identifier: "..." (with "" escape).
-                  # Mask interior characters with 'x' (preserving quotes and newlines)
-                  # so apostrophes/comment markers/keywords/semicolons inside identifiers
-                  # cannot confuse lexing or cause false positives, while keeping
-                  # ALTER TABLE "..." DROP "..." structure intact.
-                  if ch == '"':
-                      i += 1
-                      out.append('"')
-                      while i < n:
-                          c = text[i]
-                          if c == "\n":
-                              out.append("\n")
-                              line += 1
-                              i += 1
-                          elif c == '"':
-                              if i + 1 < n and text[i + 1] == '"':
-                                  out.append("xx")
-                                  i += 2
-                              else:
-                                  out.append('"')
-                                  i += 1
-                                  break
-                          else:
-                              out.append("x")
-                              i += 1
-                      continue
-
-                  # Single-quoted string literal: '...' (with '' escape) and
-                  # PostgreSQL escape string: E'...' / e'...' (with \. escapes)
-                  if ch == "'":
-                      is_escape_str = (
-                          i > 0
-                          and text[i - 1] in ("e", "E")
-                          and (i == 1 or not (text[i - 2].isalnum() or text[i - 2] in ("_", "$")))
-                      )
-                      i += 1
-                      buf_nl = 0
-                      while i < n:
-                          c = text[i]
-                          if is_escape_str and c == "\\" and i + 1 < n:
-                              if text[i + 1] == "\n":
-                                  buf_nl += 1
-                                  line += 1
-                              i += 2
-                          elif c == "\n":
-                              buf_nl += 1
-                              line += 1
-                              i += 1
-                          elif c == "'":
-                              if i + 1 < n and text[i + 1] == "'":
-                                  i += 2
-                              else:
-                                  i += 1
-                                  break
-                          else:
-                              i += 1
-                      out.append("\n" * buf_nl if buf_nl else " ")
-                      continue
-
-                  # Dollar-quoted string: $$...$$ or $tag$...$tag$
-                  # Cannot start immediately after an identifier char (a$b$ is an identifier).
-                  # Always honor its closing boundary so apostrophes or comment
-                  # markers inside $$...$$ cannot swallow subsequent top-level SQL.
-                  # Only recursively scan bodies in procedural contexts (DO / AS);
-                  # ordinary dollar-quoted data literals are masked without
-                  # collecting exemption comments.
-                  if ch == "$" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] in ("_", "$"))):
-                      m = dollar_tag_re.match(text, i)
-                      if m:
-                          tag = m.group(0)
-                          start_line = line
-                          end = text.find(tag, m.end())
-                          if end == -1:
-                              inner = text[m.end():]
-                              close_len = 0
-                              i = n
-                          else:
-                              inner = text[m.end():end]
-                              close_len = len(tag)
-                              i = end + close_len
-                          newlines = inner.count("\n")
-                          end_line = start_line + newlines
-                          is_proc_body = (not mask_dollar_quotes) and bool(proc_body_re.search("".join(out)))
-                          if not is_proc_body:
-                              out.append("\n" * newlines if newlines else " ")
-                          else:
-                              inner_clean, inner_allows = lex_sql(
-                                  inner,
-                                  mask_dollar_quotes=False,
-                                  line_offset=line_offset + start_line - 1,
-                              )
-                              # Only merge strictly interior exemption lines so a comment
-                              # inside the body on the opening/closing $$ line cannot
-                              # exempt top-level SQL on that same line.
-                              allow_lines.update(
-                                  ln for ln in inner_allows
-                                  if (line_offset + start_line) < ln < (line_offset + end_line)
-                              )
-                              out.append(" " * len(tag))
-                              out.append(inner_clean)
-                              out.append(" " * close_len)
-                          line = end_line
-                          continue
-
-                  if ch == "\n":
-                      line += 1
-                  out.append(ch)
-                  i += 1
-
-              return "".join(out), allow_lines
-
-          def find_shorthand_drop_columns(ddl_code):
-              """Find ALTER TABLE ... DROP [IF EXISTS] <col> (without COLUMN keyword)."""
-              hits = []
-              pos = 0
-              for stmt in ddl_code.split(";"):
-                  stmt_start = pos
-                  pos += len(stmt) + 1
-                  hm = alter_table_header_re.match(stmt)
-                  if not hm:
-                      continue
-                  # Split action clauses at top-level commas (outside parentheses)
-                  body = stmt[hm.end():]
-                  base = stmt_start + hm.end()
-                  depth = 0
-                  clause_start = 0
-                  for idx, ch in enumerate(body + ","):
-                      if ch == "(":
-                          depth += 1
-                      elif ch == ")" and depth > 0:
-                          depth -= 1
-                      elif ch == "," and depth == 0:
-                          raw_clause = body[clause_start:idx]
-                          lead_ws = len(raw_clause) - len(raw_clause.lstrip())
-                          clause = raw_clause.lstrip()
-                          if drop_shorthand_re.match(clause):
-                              hits.append((base + clause_start + lead_ws, base + idx))
-                          clause_start = idx + 1
-              return hits
-
-          def line_starts(text):
+          def byte_line_starts(raw_bytes):
               starts = [0]
-              for idx, ch in enumerate(text):
-                  if ch == "\n":
-                      starts.append(idx + 1)
+              pos = 0
+              while True:
+                  nl = raw_bytes.find(b"\n", pos)
+                  if nl == -1:
+                      break
+                  starts.append(nl + 1)
+                  pos = nl + 1
               return starts
 
-          # 1-3: Structural checks on every .sql file
+          def offset_to_line(starts, byte_offset):
+              if byte_offset < 0:
+                  return 1
+              return bisect.bisect_right(starts, byte_offset)
+
+          def extract_allow_lines(sql_text):
+              """Return 1-based line numbers of real SQL_COMMENT/C_COMMENT tokens
+              containing 'migration-check:allow-destructive'."""
+              raw = sql_text.encode("utf-8")
+              starts = byte_line_starts(raw)
+              allow_lines = set()
+              try:
+                  tokens = parser.scan(sql_text)
+              except Exception:
+                  return allow_lines
+              for tok in tokens:
+                  if tok.name not in ("SQL_COMMENT", "C_COMMENT"):
+                      continue
+                  slice_bytes = raw[tok.start:tok.end + 1]
+                  idx = 0
+                  while True:
+                      found = slice_bytes.find(ALLOW_MARKER, idx)
+                      if found == -1:
+                          break
+                      allow_lines.add(offset_to_line(starts, tok.start + found))
+                      idx = found + len(ALLOW_MARKER)
+              return allow_lines
+
+          def record_destructive(path, line, label, exempted, reason):
+              msg = f"{path}:{line}: destructive DDL detected ({label})"
+              if exempted:
+                  warnings.append(f"{msg} ({reason})")
+              else:
+                  errors.append(f"{msg} — add '-- migration-check:allow-destructive' on this statement if intentional")
+
+          def def_elem_str(option):
+              arg = option.arg
+              if isinstance(arg, ast.String):
+                  return arg.sval
+              if isinstance(arg, (tuple, list)):
+                  vals = [x.sval for x in arg if isinstance(x, ast.String)]
+                  return vals if vals else None
+              return None
+
+          def inspect_procedural_body(body_str, lang, path, outer_start, outer_end, outer_allowed, orig_stmt_sql=None):
+              body_allow_lines = extract_allow_lines(body_str)
+
+              if lang == "sql":
+                  try:
+                      body_stmts = pglast.parse_sql(body_str)
+                  except pglast.Error as exc:
+                      errors.append(f"{path}:{outer_start}: SQL syntax error in SQL function body: {exc}")
+                      return
+                  body_raw = body_str.encode("utf-8")
+                  body_starts = byte_line_starts(body_raw)
+                  for brs in body_stmts:
+                      b_start_off = max(0, brs.stmt_location or 0)
+                      b_end_off = b_start_off + brs.stmt_len if (brs.stmt_len or 0) > 0 else len(body_raw)
+                      b_start_line = offset_to_line(body_starts, b_start_off)
+                      b_end_line = offset_to_line(body_starts, max(b_start_off, b_end_off - 1))
+                      inline_ok = any(ln in body_allow_lines for ln in range(b_start_line, b_end_line + 1))
+                      check_ast_node(
+                          brs.stmt,
+                          path,
+                          outer_start,
+                          outer_end,
+                          inline_ok or outer_allowed,
+                          "allowlisted inline" if inline_ok else ("allow-destructive=true" if allow_destructive else "allowlisted on enclosing statement"),
+                      )
+                  return
+
+              if lang == "plpgsql":
+                  if orig_stmt_sql is not None:
+                      # Parse the real CREATE FUNCTION statement directly so RETURNS trigger
+                      # (NEW/OLD/TG_*), return types, and parameter names resolve natively.
+                      parse_target = orig_stmt_sql
+                  else:
+                      # Pick a dollar-quote tag guaranteed not to occur inside body_str.
+                      # No extra newline after {tag} so libpg_query lineno matches body_str 1:1.
+                      tag_idx = 0
+                      while True:
+                          tag = f"$pglast_{tag_idx}$"
+                          if tag not in body_str:
+                              break
+                          tag_idx += 1
+                      parse_target = f"CREATE FUNCTION _pglast_check() RETURNS void LANGUAGE plpgsql AS {tag}{body_str}{tag};"
+                  try:
+                      parsed = pglast.parse_plpgsql(parse_target)
+                  except pglast.Error as exc:
+                      errors.append(f"{path}:{outer_start}: PL/pgSQL syntax error: {exc}")
+                      return
+
+                  def walk_plpgsql(obj):
+                      if isinstance(obj, list):
+                          for item in obj:
+                              walk_plpgsql(item)
+                      elif isinstance(obj, dict):
+                          if "PLpgSQL_stmt_execsql" in obj:
+                              st = obj["PLpgSQL_stmt_execsql"]
+                              query = ((st.get("sqlstmt") or {}).get("PLpgSQL_expr") or {}).get("query", "")
+                              lineno = st.get("lineno")
+                              check_plpgsql_sql(query, lineno)
+                          if "PLpgSQL_stmt_dynexecute" in obj:
+                              st = obj["PLpgSQL_stmt_dynexecute"]
+                              expr = ((st.get("query") or {}).get("PLpgSQL_expr") or {}).get("query", "")
+                              lineno = st.get("lineno")
+                              check_plpgsql_dynexec(expr, lineno)
+                          for v in obj.values():
+                              walk_plpgsql(v)
+
+                  def is_body_line_exempt(lineno):
+                      if outer_allowed:
+                          return True, "allow-destructive=true" if allow_destructive else "allowlisted on enclosing statement"
+                      if isinstance(lineno, int) and lineno in body_allow_lines:
+                          return True, "allowlisted inline"
+                      return False, ""
+
+                  def check_plpgsql_sql(query, lineno):
+                      if not query or not query.strip():
+                          return
+                      try:
+                          q_stmts = pglast.parse_sql(query)
+                      except pglast.Error as exc:
+                          # libpg_query's PLpgSQL_expr.query omits SELECT/INSERT INTO targets,
+                          # so parse errors here indicate malformed SQL or unsupported syntax.
+                          warnings.append(f"{path}:{outer_start}: could not AST-parse PL/pgSQL SQL statement (line +{lineno or '?'}): {exc}")
+                          return
+                      exempt, reason = is_body_line_exempt(lineno)
+                      report_line = outer_start + (lineno - 1) if isinstance(lineno, int) and lineno > 0 else outer_start
+                      for qrs in q_stmts:
+                          check_ast_node(qrs.stmt, path, report_line, report_line, exempt, reason)
+
+                  def check_plpgsql_dynexec(expr, lineno):
+                      if not expr or not expr.strip():
+                          return
+                      try:
+                          expr_stmts = pglast.parse_sql(f"SELECT {expr}")
+                      except pglast.Error:
+                          return
+                      if len(expr_stmts) != 1 or not isinstance(expr_stmts[0].stmt, ast.SelectStmt):
+                          return
+                      targets = expr_stmts[0].stmt.targetList or ()
+                      if len(targets) != 1:
+                          return
+                      val = getattr(targets[0], "val", None)
+                      if not isinstance(val, ast.A_Const) or not isinstance(val.val, ast.String):
+                          return
+                      dyn_sql = val.val.sval
+                      try:
+                          d_stmts = pglast.parse_sql(dyn_sql)
+                      except pglast.Error:
+                          return
+                      exempt, reason = is_body_line_exempt(lineno)
+                      report_line = outer_start + (lineno - 1) if isinstance(lineno, int) and lineno > 0 else outer_start
+                      for drs in d_stmts:
+                          check_ast_node(drs.stmt, path, report_line, report_line, exempt, reason)
+
+                  walk_plpgsql(parsed)
+                  return
+
+              warnings.append(f"{path}:{outer_start}: procedural body in language '{lang}' was not AST-scanned")
+
+          def walk_sql_body(obj, path, start_line, end_line, exempted, reason):
+              if isinstance(obj, ast.RawStmt):
+                  check_ast_node(obj.stmt, path, start_line, end_line, exempted, reason)
+              elif isinstance(obj, ast.Node):
+                  check_ast_node(obj, path, start_line, end_line, exempted, reason)
+              elif isinstance(obj, (tuple, list)):
+                  for item in obj:
+                      walk_sql_body(item, path, start_line, end_line, exempted, reason)
+
+          def check_ast_node(node, path, start_line, end_line, exempted, reason, outer_allow_lines=None, orig_stmt_sql=None):
+              if isinstance(node, ast.DropStmt):
+                  label = DROP_LABELS.get(node.removeType)
+                  if label:
+                      record_destructive(path, start_line, label, exempted, reason)
+              elif isinstance(node, ast.TruncateStmt):
+                  record_destructive(path, start_line, "TRUNCATE", exempted, reason)
+              elif isinstance(node, ast.AlterTableStmt):
+                  for cmd in node.cmds or ():
+                      if cmd.subtype == enums.AlterTableType.AT_DropColumn:
+                          record_destructive(path, start_line, "DROP COLUMN", exempted, reason)
+                      elif cmd.subtype == enums.AlterTableType.AT_DropConstraint:
+                          record_destructive(path, start_line, "DROP CONSTRAINT", exempted, reason)
+              elif isinstance(node, ast.CreateFunctionStmt):
+                  if node.sql_body is not None:
+                      walk_sql_body(node.sql_body, path, start_line, end_line, exempted, reason)
+                  lang = "sql"
+                  bodies = []
+                  for opt in node.options or ():
+                      if opt.defname == "language":
+                          val = def_elem_str(opt)
+                          if isinstance(val, str):
+                              lang = val.lower()
+                      elif opt.defname == "as":
+                          val = def_elem_str(opt)
+                          if isinstance(val, list) and val:
+                              bodies.append(val[0])
+                          elif isinstance(val, str):
+                              bodies.append(val)
+                  for body_str in bodies:
+                      inspect_procedural_body(body_str, lang, path, start_line, end_line, exempted, orig_stmt_sql=orig_stmt_sql)
+              elif isinstance(node, ast.DoStmt):
+                  lang = "plpgsql"
+                  bodies = []
+                  for arg in node.args or ():
+                      if arg.defname == "language":
+                          val = def_elem_str(arg)
+                          if isinstance(val, str):
+                              lang = val.lower()
+                      elif arg.defname == "as":
+                          val = def_elem_str(arg)
+                          if isinstance(val, str):
+                              bodies.append(val)
+                  for body_str in bodies:
+                      inspect_procedural_body(body_str, lang, path, start_line, end_line, exempted)
+
+          # 1-3: Structural, syntax, and transaction checks on every .sql file
+          name_re = re.compile(r"^(\d{14})_[a-z0-9_]+\.sql$")
+          seen_ts = {}
+          parsed_cache = {}
+
           for fname in sql_files:
               fpath = os.path.join(migrations_dir, fname)
               m = name_re.match(fname)
@@ -427,46 +461,48 @@ jobs:
                   errors.append(f"{fpath}: migration file is empty")
                   continue
 
-              # Mask dollar-quoted bodies (e.g. PL/pgSQL functions & DO blocks)
-              # so internal BEGIN ... END; blocks don't confuse top-level
-              # transaction statement balancing.
-              tx_code, _ = lex_sql(content, mask_dollar_quotes=True)
-              begins = len(begin_re.findall(tx_code))
-              commits = len(commit_re.findall(tx_code))
-              if begins != commits:
-                  errors.append(f"{fpath}: unbalanced transaction statements (BEGIN={begins}, COMMIT/END={commits})")
-
-          # 5: Destructive DDL scan on added/modified/copied migrations
-          for path in scan_targets:
               try:
-                  with open(path, "r", encoding="utf-8") as fh:
-                      content = fh.read()
-              except UnicodeDecodeError:
+                  stmts = pglast.parse_sql(content)
+              except pglast.Error as exc:
+                  errors.append(f"{fpath}: SQL syntax error: {exc}")
                   continue
-              ddl_code, allow_lines = lex_sql(content, mask_dollar_quotes=False)
-              starts = line_starts(ddl_code)
-              for label, pat in destructive_patterns:
-                  for match in pat.finditer(ddl_code):
-                      grp = 1 if match.lastindex else 0
-                      m_start = match.start(grp)
-                      m_end = match.end(grp)
-                      start_line = bisect.bisect_right(starts, m_start)
-                      end_line = bisect.bisect_right(starts, max(m_start, m_end - 1))
-                      allow_line = any(ln in allow_lines for ln in range(start_line, end_line + 1))
-                      msg = f"{path}:{start_line}: destructive DDL detected ({label})"
-                      if allow_line or allow_destructive:
-                          warnings.append(msg + (" (allowlisted inline)" if allow_line else " (allow-destructive=true)"))
-                      else:
-                          errors.append(msg + " — add '-- migration-check:allow-destructive' on this line if intentional")
-              for h_start, h_end in find_shorthand_drop_columns(ddl_code):
-                  start_line = bisect.bisect_right(starts, h_start)
-                  end_line = bisect.bisect_right(starts, max(h_start, h_end - 1))
-                  allow_line = any(ln in allow_lines for ln in range(start_line, end_line + 1))
-                  msg = f"{path}:{start_line}: destructive DDL detected (DROP COLUMN)"
-                  if allow_line or allow_destructive:
-                      warnings.append(msg + (" (allowlisted inline)" if allow_line else " (allow-destructive=true)"))
-                  else:
-                      errors.append(msg + " — add '-- migration-check:allow-destructive' on this line if intentional")
+
+              parsed_cache[fpath] = (content, stmts)
+
+              depth = 0
+              min_depth = 0
+              for rs in stmts:
+                  st = rs.stmt
+                  if isinstance(st, ast.TransactionStmt):
+                      if st.kind in TX_BEGIN_KINDS:
+                          depth += 1
+                      elif st.kind in TX_END_KINDS:
+                          depth -= 1
+                          if depth < min_depth:
+                              min_depth = depth
+              if depth != 0 or min_depth < 0:
+                  errors.append(f"{fpath}: unbalanced transaction statements (final depth={depth}, min depth={min_depth})")
+
+          # 5: AST-based destructive DDL scan on added/modified/copied migrations
+          for path in scan_targets:
+              cached = parsed_cache.get(path)
+              if cached is None:
+                  continue
+              content, stmts = cached
+              raw_bytes = content.encode("utf-8")
+              starts = byte_line_starts(raw_bytes)
+              top_allow_lines = extract_allow_lines(content)
+
+              for rs in stmts:
+                  start_off = max(0, rs.stmt_location or 0)
+                  end_off = start_off + rs.stmt_len if (rs.stmt_len or 0) > 0 else len(raw_bytes)
+                  stmt_sql = raw_bytes[start_off:end_off].decode("utf-8", errors="replace")
+                  start_line = offset_to_line(starts, start_off)
+                  end_line = offset_to_line(starts, max(start_off, end_off - 1))
+                  inline_ok = any(ln in top_allow_lines for ln in range(start_line, end_line + 1))
+                  exempted = allow_destructive or inline_ok
+                  reason = "allowlisted inline" if inline_ok else "allow-destructive=true"
+                  check_ast_node(rs.stmt, path, start_line, end_line, exempted, reason, top_allow_lines, orig_stmt_sql=stmt_sql)
 
           for w in warnings:
               print(f"::warning::{w}")

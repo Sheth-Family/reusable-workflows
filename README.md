@@ -101,11 +101,14 @@ constraint, not a general pattern.
   with `pip` caching, configurable `working-directory` and
   `requirements-file`, non-secret `test-env` vars passed strictly to pytest,
   and optional `pip-audit-ignore` IDs.
-- `supabase-migration-check.yml` — PR-time Supabase SQL migration validation:
+- `supabase-migration-check.yml` — PR-time Supabase SQL migration validation
+  powered by PostgreSQL's real parser via hash-pinned `pglast` (`libpg_query`):
   enforces `14-digit-timestamp_snake_case.sql` naming, unique timestamps,
-  non-empty valid UTF-8, balanced `BEGIN`/`COMMIT` blocks, immutability of
-  pre-existing migrations on PRs, and blocks destructive DDL unless marked
-  `-- migration-check:allow-destructive` (or `allow-destructive: true`).
+  non-empty valid UTF-8, symlink rejection, PostgreSQL syntax parsing, balanced
+  top-level transactions, immutability of pre-existing migrations on PRs, and
+  AST-based destructive DDL guards (including `sql_body`, SQL/PLpgSQL `DO` and
+  function bodies, and static `EXECUTE '...'`) unless marked by a real SQL
+  comment `-- migration-check:allow-destructive` (or `allow-destructive: true`).
 - `ci-lint-workflows.yml` — actionlint + shellcheck on the calling repo's
   own workflow files.
 - `secret-scan.yml` — gitleaks, pinned binary install (not the marketplace

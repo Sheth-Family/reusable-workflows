@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Unit tests for the inline Python validator inside
+# Unit tests for the inline pglast AST validator inside
 # .github/workflows/supabase-migration-check.yml.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -10,6 +10,31 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 CHECK_PY="${TMP_DIR}/check_migrations.py"
+
+# Locate Python 3.12 (required for hash-pinned cp312 pglast wheel)
+PY_BIN=""
+for candidate in python3.12 python3; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    VER=$("$candidate" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+    if [ "$VER" = "3.12" ]; then
+      PY_BIN="$candidate"
+      break
+    fi
+  fi
+done
+if [ -z "$PY_BIN" ]; then
+  echo "Python 3.12 is required to run supabase-migration-check unit tests." >&2
+  exit 1
+fi
+
+"$PY_BIN" -m venv "${TMP_DIR}/venv"
+cat > "${TMP_DIR}/pglast-requirements.txt" <<'REQ'
+pglast==8.9 \
+  --hash=sha256:8e77490a0d9f589c35c7bd25318ed95ccb3c93aef5d362a5b82890f63284d440 \
+  --hash=sha256:93be5cfea643e1fc40a7e0b2b98ed1d430fe6345e2a37d7c173e5d140a13f099 \
+  --hash=sha256:42d951836469d9b521a35dec809dbfb368f4611b391b2cc845803d3f7b9edd7e
+REQ
+"${TMP_DIR}/venv/bin/pip" install --quiet --no-deps --only-binary=:all: --require-hashes -r "${TMP_DIR}/pglast-requirements.txt"
 
 python3 - "$WORKFLOW_FILE" "$CHECK_PY" <<'PY'
 import sys
@@ -20,11 +45,11 @@ with open(wf_path, "r", encoding="utf-8") as f:
 
 start = None
 for i, line in enumerate(lines):
-    if line.strip() == "python3 - <<'PY'":
+    if "<<'PY'" in line and "PGLAST_PYTHON" in line:
         start = i + 1
         break
 if start is None:
-    raise SystemExit("Could not find python3 heredoc in supabase-migration-check.yml")
+    raise SystemExit("Could not find pglast python heredoc in supabase-migration-check.yml")
 
 body = []
 base_indent = None
@@ -80,7 +105,7 @@ run_check() {
     ALLOW_DESTRUCTIVE="$allow_destructive" \
     ALLOW_MODIFY_EXISTING="$allow_modify" \
     BASE_REF="$base_ref" \
-    python3 "$CHECK_PY"
+    "${TMP_DIR}/venv/bin/python" "$CHECK_PY"
   ) > "$out_file" 2>&1
   local rc=$?
   set -e
@@ -439,6 +464,71 @@ echo "DROP TABLE users;" > "$R38/payload.sql"
 ln -s "../../payload.sql" "$R38/supabase/migrations/20260102000000_link.sql"
 git -C "$R38" add -A && git -C "$R38" commit -q -m "add symlink migration"
 run_check "symlink-new-migration-blocked" "$R38" 1 "symlinks are not permitted"
+
+# 39. Single-quoted DO body containing DROP TABLE is blocked
+R39="${TMP_DIR}/r39"
+init_repo "$R39"
+cat > "$R39/supabase/migrations/20260102000000_single_quoted_do.sql" <<'SQL'
+DO 'BEGIN DROP TABLE users; END;';
+SQL
+git -C "$R39" add . && git -C "$R39" commit -q -m "single quoted do"
+run_check "single-quoted-do-body-blocked" "$R39" 1 "destructive DDL detected (DROP TABLE)"
+
+# 40. SQL-standard BEGIN ATOMIC ... END function passes transaction check
+R40="${TMP_DIR}/r40"
+init_repo "$R40"
+cat > "$R40/supabase/migrations/20260102000000_begin_atomic_ok.sql" <<'SQL'
+CREATE FUNCTION one() RETURNS integer LANGUAGE SQL BEGIN ATOMIC SELECT 1; END;
+SQL
+git -C "$R40" add . && git -C "$R40" commit -q -m "begin atomic ok"
+run_check "sql-begin-atomic-function-passes" "$R40" 0 "passed."
+
+# 41. SQL-standard BEGIN ATOMIC ... END function with DROP TABLE is blocked
+R41="${TMP_DIR}/r41"
+init_repo "$R41"
+cat > "$R41/supabase/migrations/20260102000000_begin_atomic_bad.sql" <<'SQL'
+CREATE FUNCTION bad_fn() RETURNS void LANGUAGE SQL BEGIN ATOMIC DROP TABLE users; END;
+SQL
+git -C "$R41" add . && git -C "$R41" commit -q -m "begin atomic bad"
+run_check "sql-begin-atomic-destructive-blocked" "$R41" 1 "destructive DDL detected (DROP TABLE)"
+
+# 42. PL/pgSQL RETURNING ... INTO STRICT parses cleanly
+R42="${TMP_DIR}/r42"
+init_repo "$R42"
+cat > "$R42/supabase/migrations/20260102000000_returning_into_strict.sql" <<'SQL'
+CREATE FUNCTION ins_user() RETURNS uuid LANGUAGE plpgsql AS $$
+DECLARE
+  v_id uuid;
+BEGIN
+  INSERT INTO users VALUES (gen_random_uuid()) RETURNING id INTO STRICT v_id;
+  RETURN v_id;
+END;
+$$;
+SQL
+git -C "$R42" add . && git -C "$R42" commit -q -m "returning into strict"
+run_check "plpgsql-returning-into-strict-passes" "$R42" 0 "passed."
+
+# 43. PL/pgSQL dynamic EXECUTE 'DROP TABLE users' is blocked
+R43="${TMP_DIR}/r43"
+init_repo "$R43"
+cat > "$R43/supabase/migrations/20260102000000_dynexec_drop.sql" <<'SQL'
+DO $$
+BEGIN
+  EXECUTE 'DROP TABLE users';
+END;
+$$;
+SQL
+git -C "$R43" add . && git -C "$R43" commit -q -m "dynexec drop"
+run_check "plpgsql-dynamic-execute-drop-blocked" "$R43" 1 "destructive DDL detected (DROP TABLE)"
+
+# 44. SQL syntax error is caught and fails closed
+R44="${TMP_DIR}/r44"
+init_repo "$R44"
+cat > "$R44/supabase/migrations/20260102000000_syntax_err.sql" <<'SQL'
+CREATE TABL broken (
+SQL
+git -C "$R44" add . && git -C "$R44" commit -q -m "syntax error"
+run_check "sql-syntax-error-blocked" "$R44" 1 "SQL syntax error"
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
