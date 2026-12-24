@@ -227,10 +227,10 @@ on:
         type: string
         default: ""
       enable-image-scan:
-        description: "Run pinned-binary Trivy vulnerability scanning on the built Docker image before pushing to Artifact Registry and deploying. Opt-in initially while existing ventures are brought up to spec; planned to become default-on once all ventures pass cleanly."
+        description: "Run pinned-binary Trivy vulnerability scanning on the built Docker image before pushing to Artifact Registry and deploying. Enabled by default; set to false only with an explicit temporary exception."
         required: false
         type: boolean
-        default: false
+        default: true
       image-scan-severity:
         description: "Comma-separated Trivy severity levels to fail on when enable-image-scan is true (e.g. 'HIGH,CRITICAL')."
         required: false
