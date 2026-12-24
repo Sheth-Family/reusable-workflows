@@ -103,7 +103,8 @@ constraint, not a general pattern.
   and optional `pip-audit-ignore` IDs.
 - `supabase-migration-check.yml` — PR-time Supabase SQL migration validation
   powered by PostgreSQL's real parser via hash-pinned `pglast` (`libpg_query`):
-  enforces `14-digit-timestamp_snake_case.sql` naming, unique timestamps,
+  enforces 4-digit sequential (`0001_name.sql`) or 14-digit timestamp
+  (`20260101120000_name.sql`) naming, unique prefixes,
   non-empty valid UTF-8, symlink rejection, PostgreSQL syntax parsing, balanced
   top-level transactions, immutability of pre-existing migrations on PRs, and
   AST-based destructive DDL guards (including `sql_body`, SQL/PLpgSQL `DO` and

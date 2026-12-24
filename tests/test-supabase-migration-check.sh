@@ -152,7 +152,7 @@ R3="${TMP_DIR}/r3"
 init_repo "$R3"
 echo "CREATE TABLE dup (id int);" > "$R3/supabase/migrations/20260101000000_dup.sql"
 git -C "$R3" add . && git -C "$R3" commit -q -m "dup ts"
-run_check "duplicate-timestamp" "$R3" 1 "duplicate timestamp prefix"
+run_check "duplicate-timestamp" "$R3" 1 "duplicate migration prefix"
 
 # 4. Empty file
 R4="${TMP_DIR}/r4"
@@ -595,6 +595,23 @@ DROP TABLE users; -- migration-check:allow-destructive
 SQL
 git -C "$R50" add . && git -C "$R50" commit -q -m "allow comment inline"
 run_check "inline-comment-same-line-exempts-drop" "$R50" 0 "::warning::"
+
+# 51. 4-digit sequential migration prefix passes
+R51="${TMP_DIR}/r51"
+init_repo "$R51"
+cat > "$R51/supabase/migrations/0001_create_profiles.sql" <<'SQL'
+CREATE TABLE profiles (id uuid PRIMARY KEY);
+SQL
+git -C "$R51" add . && git -C "$R51" commit -q -m "seq prefix"
+run_check "sequential-4digit-prefix-passes" "$R51" 0 "passed."
+
+# 52. Duplicate 4-digit sequential prefix fails
+R52="${TMP_DIR}/r52"
+init_repo "$R52"
+echo "CREATE TABLE a (id int);" > "$R52/supabase/migrations/0001_first.sql"
+echo "CREATE TABLE b (id int);" > "$R52/supabase/migrations/0001_second.sql"
+git -C "$R52" add . && git -C "$R52" commit -q -m "dup seq prefix"
+run_check "duplicate-4digit-prefix-blocked" "$R52" 1 "duplicate migration prefix"
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
