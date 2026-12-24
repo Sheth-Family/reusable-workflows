@@ -1,0 +1,164 @@
+name: Release
+
+# Cuts a versioned semver tag (e.g. v1.7.0), creates a GitHub Release with
+# generated release notes, and optionally moves the floating major tag (v1).
+# Fails closed unless dispatched from `main` on a commit where Validate passed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semver tag to cut (e.g. v1.7.0)."
+        required: true
+        type: string
+      update-major-tag:
+        description: "Force-update the floating major tag (e.g. v1) to point at this release."
+        required: false
+        type: boolean
+        default: true
+      dry-run:
+        description: "Validate inputs and CI status without pushing tags or creating a release."
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Tag & publish release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release preconditions
+        id: prep
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GITHUB_REF: ${{ github.ref }}
+          HEAD_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Releases must be cut from refs/heads/main (got '$GITHUB_REF')."
+            exit 1
+          fi
+          VERSION="$INPUT_VERSION"
+          if [[ "$VERSION" != v* ]]; then
+            VERSION="v${VERSION}"
+          fi
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version '$INPUT_VERSION' — expected semver like v1.7.0."
+            exit 1
+          fi
+          MAJOR_TAG="${VERSION%%.*}"
+
+          if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
+            echo "::error::Tag '${VERSION}' already exists."
+            exit 1
+          fi
+
+          # Verify Validate workflow succeeded on HEAD_SHA (fail closed)
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+
+          repo = os.environ["REPO"]
+          sha = os.environ["HEAD_SHA"]
+          token = os.environ["GH_TOKEN"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/actions/runs?head_sha={sha}&per_page=100",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "reusable-workflows-release",
+              },
+          )
+          with urllib.request.urlopen(req) as resp:
+              runs = json.loads(resp.read().decode("utf-8")).get("workflow_runs", [])
+          validate_runs = [r for r in runs if r.get("name") == "Validate"]
+          if not validate_runs:
+              print(f"::error::No Validate workflow run found for commit {sha} — refusing to release.")
+              sys.exit(1)
+          passing = [r for r in validate_runs if r.get("status") == "completed" and r.get("conclusion") == "success"]
+          if not passing:
+              print(f"::error::Validate workflow has not succeeded on commit {sha} — refusing to release.")
+              sys.exit(1)
+          print(f"Verified Validate run {passing[0]['id']} passed on {sha}.")
+          PY
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "major_tag=${MAJOR_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Validated release ${VERSION} (major tag: ${MAJOR_TAG}) on ${HEAD_SHA}"
+
+      - name: Publish tags and GitHub Release
+        env:
+          VERSION: ${{ steps.prep.outputs.version }}
+          MAJOR_TAG: ${{ steps.prep.outputs.major_tag }}
+          UPDATE_MAJOR: ${{ inputs.update-major-tag }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          HEAD_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "DRY RUN: would create annotated tag ${VERSION} at ${HEAD_SHA}, publish GitHub Release, and update-major-tag=${UPDATE_MAJOR} (${MAJOR_TAG})."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+          echo "::add-mask::${AUTH_B64}"
+
+          git tag -a "$VERSION" -m "Release ${VERSION}" "$HEAD_SHA"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git push origin -- "refs/tags/${VERSION}"
+
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          repo = os.environ["REPO"]
+          version = os.environ["VERSION"]
+          sha = os.environ["HEAD_SHA"]
+          token = os.environ["GH_TOKEN"]
+          payload = json.dumps({
+              "tag_name": version,
+              "target_commitish": sha,
+              "name": version,
+              "generate_release_notes": True,
+          }).encode("utf-8")
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases",
+              data=payload,
+              method="POST",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "User-Agent": "reusable-workflows-release",
+              },
+          )
+          with urllib.request.urlopen(req) as resp:
+              rel = json.loads(resp.read().decode("utf-8"))
+          print(f"Published GitHub Release: {rel['html_url']}")
+          PY
+
+          if [ "$UPDATE_MAJOR" = "true" ]; then
+            git tag -f "$MAJOR_TAG" "$HEAD_SHA"
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git push origin --force -- "refs/tags/${MAJOR_TAG}"
+            echo "Updated floating major tag ${MAJOR_TAG} → ${HEAD_SHA}"
+          fi
