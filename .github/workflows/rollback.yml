@@ -254,16 +254,44 @@ jobs:
               exit 1
             fi
           else
-            TARGET=$(gcloud run revisions list \
+            CUR_AT=$(gcloud run revisions describe "$CURRENT" \
+              --region="$REGION" \
+              --project="$PROJECT_ID" \
+              --format='value(metadata.creationTimestamp)')
+            if [ -z "$CUR_AT" ]; then
+              echo "::error::Could not determine creationTimestamp for currently serving revision '$CURRENT'."
+              exit 1
+            fi
+            REVS_JSON=$(gcloud run revisions list \
               --service="$SERVICE" \
               --region="$REGION" \
               --project="$PROJECT_ID" \
               --sort-by='~metadata.creationTimestamp' \
-              --format=json \
-              | jq -r --arg cur "$CURRENT" '
-                [.[] | select(.metadata.name != $cur and any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name]
-                | .[0] // empty
-              ')
+              --format=json)
+            TARGET=$(REVS_JSON="$REVS_JSON" CURRENT="$CURRENT" CUR_AT="$CUR_AT" python3 - <<'PY'
+          import datetime, json, os
+
+          def parse_ts(s):
+              return datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+          revs = json.loads(os.environ["REVS_JSON"])
+          cur = os.environ["CURRENT"]
+          cur_at = parse_ts(os.environ["CUR_AT"])
+          candidates = []
+          for r in revs:
+              name = (r.get("metadata") or {}).get("name", "")
+              ts_raw = (r.get("metadata") or {}).get("creationTimestamp", "")
+              conds = (r.get("status") or {}).get("conditions") or []
+              ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
+              if not name or name == cur or not ts_raw or not ready:
+                  continue
+              ts = parse_ts(ts_raw)
+              if ts < cur_at:
+                  candidates.append((ts, name))
+          candidates.sort(key=lambda item: item[0], reverse=True)
+          print(candidates[0][1] if candidates else "")
+          PY
+          )
           fi
 
           if [ -z "$TARGET" ]; then
@@ -473,10 +501,11 @@ jobs:
             exit 1
           fi
           echo "rollback_deploy_id=${ROLLBACK_DEPLOY_ID}" >> "$GITHUB_OUTPUT"
-          echo "rolled_back=true" >> "$GITHUB_OUTPUT"
+          echo "rollback_triggered=true" >> "$GITHUB_OUTPUT"
           echo "Triggered Render rollback deploy: ${ROLLBACK_DEPLOY_ID}"
 
       - name: Wait for rolled-back Render deploy to go live
+        id: wait_live
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           SERVICE_ID: ${{ inputs.render-web-service-id }}
@@ -490,7 +519,10 @@ jobs:
             status=$(printf '%s' "$deploy" | jq -r '.status // empty')
             echo "Attempt $i: ${ROLLBACK_DEPLOY_ID} → ${status}"
             case "$status" in
-              live) exit 0 ;;
+              live)
+                echo "rollback_completed=true" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
               build_failed|update_failed|canceled|deactivated)
                 echo "::error::Render rollback deploy ${ROLLBACK_DEPLOY_ID} reached terminal failure status '${status}'."
                 exit 1
@@ -533,7 +565,9 @@ jobs:
           ENVIRONMENT: ${{ inputs.environment }}
           FROM_DEPLOY: ${{ steps.rollback.outputs.from_deploy }}
           TO_DEPLOY: ${{ steps.rollback.outputs.to_deploy }}
-          ROLLED_BACK: ${{ steps.rollback.outputs.rolled_back || 'false' }}
+          ROLLBACK_DEPLOY_ID: ${{ steps.rollback.outputs.rollback_deploy_id }}
+          ROLLBACK_TRIGGERED: ${{ steps.rollback.outputs.rollback_triggered || 'false' }}
+          ROLLED_BACK: ${{ steps.wait_live.outputs.rollback_completed || 'false' }}
           SMOKE_RESULT: ${{ steps.smoke.outcome }}
           REASON: ${{ inputs.reason }}
           ACTOR: ${{ github.actor }}
@@ -548,6 +582,8 @@ jobs:
             --arg environment "$ENVIRONMENT" \
             --arg from_deploy "$FROM_DEPLOY" \
             --arg to_deploy "$TO_DEPLOY" \
+            --arg rollback_deploy_id "$ROLLBACK_DEPLOY_ID" \
+            --arg rollback_triggered "$ROLLBACK_TRIGGERED" \
             --arg rollback_completed "$ROLLED_BACK" \
             --arg smoke_result "$SMOKE_RESULT" \
             --arg reason "$REASON" \
@@ -555,9 +591,9 @@ jobs:
             --arg run_id "$RUN_ID" \
             --arg run_url "$RUN_URL" \
             '{event: $event, platform: $platform, service_id: $service_id, environment: $environment,
-              from_deploy: $from_deploy, to_deploy: $to_deploy,
-              rollback_completed: $rollback_completed, smoke_result: $smoke_result,
-              reason: $reason, actor: $actor, run_id: $run_id, run_url: $run_url}' \
+              from_deploy: $from_deploy, to_deploy: $to_deploy, rollback_deploy_id: $rollback_deploy_id,
+              rollback_triggered: $rollback_triggered, rollback_completed: $rollback_completed,
+              smoke_result: $smoke_result, reason: $reason, actor: $actor, run_id: $run_id, run_url: $run_url}' \
             > /tmp/rollback-evidence.json
           cat /tmp/rollback-evidence.json
           if [ -n "${MISSION_CONTROL_URL:-}" ]; then
