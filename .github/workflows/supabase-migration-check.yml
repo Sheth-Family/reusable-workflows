@@ -221,28 +221,68 @@ jobs:
                   return 1
               return bisect.bisect_right(starts, byte_offset)
 
-          def extract_allow_lines(sql_text):
-              """Return 1-based line numbers of real SQL_COMMENT/C_COMMENT tokens
-              containing 'migration-check:allow-destructive'."""
+          def scan_sql_metadata(sql_text):
+              """Scan SQL once with PostgreSQL's lexer.
+
+              Returns (non_comment_toks, allow_lines, code_lines) where:
+              - non_comment_toks: list of (start, end, name) tuples
+              - allow_lines: set of 1-based line numbers containing a real
+                SQL_COMMENT/C_COMMENT with 'migration-check:allow-destructive'
+              - code_lines: set of 1-based line numbers containing any
+                non-comment token
+              """
               raw = sql_text.encode("utf-8")
               starts = byte_line_starts(raw)
+              non_comment_toks = []
               allow_lines = set()
+              code_lines = set()
               try:
                   tokens = parser.scan(sql_text)
               except Exception:
-                  return allow_lines
+                  return non_comment_toks, allow_lines, code_lines
               for tok in tokens:
-                  if tok.name not in ("SQL_COMMENT", "C_COMMENT"):
-                      continue
-                  slice_bytes = raw[tok.start:tok.end + 1]
-                  idx = 0
-                  while True:
-                      found = slice_bytes.find(ALLOW_MARKER, idx)
-                      if found == -1:
-                          break
-                      allow_lines.add(offset_to_line(starts, tok.start + found))
-                      idx = found + len(ALLOW_MARKER)
+                  if tok.name in ("SQL_COMMENT", "C_COMMENT"):
+                      slice_bytes = raw[tok.start:tok.end + 1]
+                      idx = 0
+                      while True:
+                          found = slice_bytes.find(ALLOW_MARKER, idx)
+                          if found == -1:
+                              break
+                          allow_lines.add(offset_to_line(starts, tok.start + found))
+                          idx = found + len(ALLOW_MARKER)
+                  else:
+                      non_comment_toks.append((tok.start, tok.end, tok.name))
+                      s_ln = offset_to_line(starts, tok.start)
+                      e_ln = offset_to_line(starts, tok.end)
+                      for ln in range(s_ln, e_ln + 1):
+                          code_lines.add(ln)
+              return non_comment_toks, allow_lines, code_lines
+
+          def extract_allow_lines(sql_text):
+              _, allow_lines, _ = scan_sql_metadata(sql_text)
               return allow_lines
+
+          def statement_span_and_exempt(starts, start_off, end_off, non_comment_toks, allow_lines, code_lines):
+              """Map a RawStmt byte slice to its actual non-comment token line span
+              and check whether a real allow-destructive comment applies to it.
+
+              Accepts:
+              - any allow comment on a line inside [tok_start_line, tok_end_line]
+              - a standalone allow comment on line (tok_start_line - 1) ONLY when
+                that line has no non-comment tokens (prevents a trailing comment on
+                the previous statement from exempting the next statement).
+              """
+              st_toks = [t for t in non_comment_toks if t[0] >= start_off and t[1] < end_off]
+              if st_toks:
+                  s_line = offset_to_line(starts, st_toks[0][0])
+                  e_line = offset_to_line(starts, st_toks[-1][1])
+              else:
+                  s_line = offset_to_line(starts, start_off)
+                  e_line = offset_to_line(starts, max(start_off, end_off - 1))
+              inline_ok = any(ln in allow_lines for ln in range(s_line, e_line + 1))
+              if not inline_ok and (s_line - 1) in allow_lines and (s_line - 1) not in code_lines:
+                  inline_ok = True
+              return s_line, e_line, inline_ok
 
           def record_destructive(path, line, label, exempted, reason):
               msg = f"{path}:{line}: destructive DDL detected ({label})"
@@ -271,12 +311,11 @@ jobs:
                       return
                   body_raw = body_str.encode("utf-8")
                   body_starts = byte_line_starts(body_raw)
+                  b_toks, b_allows, b_code_lines = scan_sql_metadata(body_str)
                   for brs in body_stmts:
                       b_start_off = max(0, brs.stmt_location or 0)
                       b_end_off = b_start_off + brs.stmt_len if (brs.stmt_len or 0) > 0 else len(body_raw)
-                      b_start_line = offset_to_line(body_starts, b_start_off)
-                      b_end_line = offset_to_line(body_starts, max(b_start_off, b_end_off - 1))
-                      inline_ok = any(ln in body_allow_lines for ln in range(b_start_line, b_end_line + 1))
+                      _, _, inline_ok = statement_span_and_exempt(body_starts, b_start_off, b_end_off, b_toks, b_allows, b_code_lines)
                       check_ast_node(
                           brs.stmt,
                           path,
@@ -480,6 +519,9 @@ jobs:
                           depth -= 1
                           if depth < min_depth:
                               min_depth = depth
+                          # COMMIT/ROLLBACK AND CHAIN immediately opens a new transaction
+                          if getattr(st, "chain", False):
+                              depth += 1
               if depth != 0 or min_depth < 0:
                   errors.append(f"{fpath}: unbalanced transaction statements (final depth={depth}, min depth={min_depth})")
 
@@ -491,15 +533,15 @@ jobs:
               content, stmts = cached
               raw_bytes = content.encode("utf-8")
               starts = byte_line_starts(raw_bytes)
-              top_allow_lines = extract_allow_lines(content)
+              non_comment_toks, top_allow_lines, code_lines = scan_sql_metadata(content)
 
               for rs in stmts:
                   start_off = max(0, rs.stmt_location or 0)
                   end_off = start_off + rs.stmt_len if (rs.stmt_len or 0) > 0 else len(raw_bytes)
                   stmt_sql = raw_bytes[start_off:end_off].decode("utf-8", errors="replace")
-                  start_line = offset_to_line(starts, start_off)
-                  end_line = offset_to_line(starts, max(start_off, end_off - 1))
-                  inline_ok = any(ln in top_allow_lines for ln in range(start_line, end_line + 1))
+                  start_line, end_line, inline_ok = statement_span_and_exempt(
+                      starts, start_off, end_off, non_comment_toks, top_allow_lines, code_lines
+                  )
                   exempted = allow_destructive or inline_ok
                   reason = "allowlisted inline" if inline_ok else "allow-destructive=true"
                   check_ast_node(rs.stmt, path, start_line, end_line, exempted, reason, top_allow_lines, orig_stmt_sql=stmt_sql)

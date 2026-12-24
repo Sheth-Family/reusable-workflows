@@ -530,6 +530,72 @@ SQL
 git -C "$R44" add . && git -C "$R44" commit -q -m "syntax error"
 run_check "sql-syntax-error-blocked" "$R44" 1 "SQL syntax error"
 
+# 45. COMMIT AND CHAIN balances cleanly
+R45="${TMP_DIR}/r45"
+init_repo "$R45"
+cat > "$R45/supabase/migrations/20260102000000_commit_chain.sql" <<'SQL'
+BEGIN;
+SELECT 1;
+COMMIT AND CHAIN;
+SELECT 2;
+COMMIT;
+SQL
+git -C "$R45" add . && git -C "$R45" commit -q -m "commit chain"
+run_check "commit-and-chain-passes" "$R45" 0 "passed."
+
+# 46. ROLLBACK AND CHAIN balances cleanly
+R46="${TMP_DIR}/r46"
+init_repo "$R46"
+cat > "$R46/supabase/migrations/20260102000000_rollback_chain.sql" <<'SQL'
+BEGIN;
+SELECT 1;
+ROLLBACK AND CHAIN;
+SELECT 2;
+COMMIT;
+SQL
+git -C "$R46" add . && git -C "$R46" commit -q -m "rollback chain"
+run_check "rollback-and-chain-passes" "$R46" 0 "passed."
+
+# 47. Unmatched COMMIT AND CHAIN fails balance check
+R47="${TMP_DIR}/r47"
+init_repo "$R47"
+cat > "$R47/supabase/migrations/20260102000000_unmatched_chain.sql" <<'SQL'
+COMMIT AND CHAIN;
+SELECT 2;
+COMMIT;
+SQL
+git -C "$R47" add . && git -C "$R47" commit -q -m "unmatched commit chain"
+run_check "unmatched-commit-and-chain-blocked" "$R47" 1 "unbalanced transaction statements"
+
+# 48. Trailing allow comment on previous statement does NOT exempt next DROP
+R48="${TMP_DIR}/r48"
+init_repo "$R48"
+cat > "$R48/supabase/migrations/20260102000000_prev_stmt_comment.sql" <<'SQL'
+CREATE TABLE scratch (id int); -- migration-check:allow-destructive
+DROP TABLE users;
+SQL
+git -C "$R48" add . && git -C "$R48" commit -q -m "prev stmt trailing comment"
+run_check "prev-stmt-allow-does-not-exempt-next-drop" "$R48" 1 "destructive DDL detected (DROP TABLE)"
+
+# 49. Standalone allow comment directly above DROP TABLE exempts it
+R49="${TMP_DIR}/r49"
+init_repo "$R49"
+cat > "$R49/supabase/migrations/20260102000000_comment_above.sql" <<'SQL'
+-- migration-check:allow-destructive
+DROP TABLE users;
+SQL
+git -C "$R49" add . && git -C "$R49" commit -q -m "allow comment above"
+run_check "standalone-comment-above-exempts-drop" "$R49" 0 "::warning::"
+
+# 50. Trailing allow comment on same line as DROP TABLE exempts it
+R50="${TMP_DIR}/r50"
+init_repo "$R50"
+cat > "$R50/supabase/migrations/20260102000000_comment_inline.sql" <<'SQL'
+DROP TABLE users; -- migration-check:allow-destructive
+SQL
+git -C "$R50" add . && git -C "$R50" commit -q -m "allow comment inline"
+run_check "inline-comment-same-line-exempts-drop" "$R50" 0 "::warning::"
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 if [ "$FAIL" -ne 0 ]; then
