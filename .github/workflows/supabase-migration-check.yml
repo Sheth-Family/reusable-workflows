@@ -2,8 +2,10 @@ name: Supabase Migration Check (reusable)
 
 # Validates Supabase SQL migrations at PR time (before they ever hit db push)
 # using PostgreSQL's real parser via hash-pinned pglast (libpg_query):
-#   1. Naming format: 14-digit timestamp prefix + lowercase snake_case slug.
-#   2. Uniqueness: no duplicate 14-digit timestamp prefixes.
+#   1. Naming format: 4-digit sequential (e.g. 0001_create_profiles.sql) or
+#      14-digit timestamp prefix (e.g. 20260101120000_create_users.sql) +
+#      lowercase snake_case slug.
+#   2. Uniqueness: no duplicate 4-digit or 14-digit numeric prefixes.
 #   3. Integrity & syntax: non-empty valid UTF-8 SQL, symlink rejection,
 #      real PostgreSQL syntax parsing, and balanced top-level transactions
 #      (ignoring BEGIN ATOMIC / PL/pgSQL blocks automatically).
@@ -473,7 +475,7 @@ jobs:
                       inspect_procedural_body(body_str, lang, path, start_line, end_line, exempted)
 
           # 1-3: Structural, syntax, and transaction checks on every .sql file
-          name_re = re.compile(r"^(\d{14})_[a-z0-9_]+\.sql$")
+          name_re = re.compile(r"^(\d{4}|\d{14})_[a-z0-9_]+\.sql$")
           seen_ts = {}
           parsed_cache = {}
 
@@ -481,11 +483,11 @@ jobs:
               fpath = os.path.join(migrations_dir, fname)
               m = name_re.match(fname)
               if not m:
-                  errors.append(f"{fpath}: invalid filename (expected 14-digit timestamp + lowercase snake_case, e.g. 20260101120000_create_users.sql)")
+                  errors.append(f"{fpath}: invalid filename (expected 4-digit sequential or 14-digit timestamp prefix + lowercase snake_case, e.g. 0001_create_users.sql or 20260101120000_create_users.sql)")
               else:
                   ts = m.group(1)
                   if ts in seen_ts:
-                      errors.append(f"{fpath}: duplicate timestamp prefix '{ts}' (also used by {seen_ts[ts]})")
+                      errors.append(f"{fpath}: duplicate migration prefix '{ts}' (also used by {seen_ts[ts]})")
                   else:
                       seen_ts[ts] = fpath
 

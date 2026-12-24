@@ -138,7 +138,7 @@ jobs:
           echo "Polling $HEALTH_URL ..."
           ok=0
           for i in $(seq 1 12); do
-            HTTP_CODE=$(curl -sf --max-time 10 -w '%{http_code}' -o /tmp/health.json "$HEALTH_URL" 2>/dev/null || echo "000")
+            HTTP_CODE=$(curl -s --max-time 10 -w '%{http_code}' -o /tmp/health.json -- "$HEALTH_URL" 2>/dev/null || echo "000")
             if [ "$HTTP_CODE" = "200" ]; then
               echo "✅ Smoke passed (attempt $i)"
               cat /tmp/health.json
@@ -168,21 +168,22 @@ jobs:
             exit 1
           fi
           deploys=$(jq -rn --arg v "$RENDER_API_KEY" '"header = \"Authorization: Bearer " + ($v | gsub("[\r\n]"; "") | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\""' | curl -sf -K - \
-            "https://api.render.com/v1/services/${SERVICE_ID}/deploys?limit=10")
-          # First "live" deploy that ISN'T the one we just failed on.
-          prior_id=$(printf '%s' "$deploys" | TARGET_ID="$TARGET_ID" python3 -c '
-          import json, os, sys
-          deploys = json.load(sys.stdin)
+            "https://api.render.com/v1/services/${SERVICE_ID}/deploys?limit=15")
+          # Prior deploys transition to "deactivated" once a newer deploy goes live.
+          prior_id=$(DEPLOYS_JSON="$deploys" TARGET_ID="$TARGET_ID" python3 - <<'PY'
+          import json, os
+          deploys = json.loads(os.environ["DEPLOYS_JSON"])
           skip = os.environ["TARGET_ID"]
           for entry in deploys:
               d = entry.get("deploy", entry)
-              if d.get("status") == "live" and d.get("id") != skip:
+              if d.get("status") == "deactivated" and d.get("id") != skip:
                   print(d["id"])
                   break
-          ')
+          PY
+          )
           if [ -z "$prior_id" ]; then
-            echo "⚠️  No prior successful deploy found — nothing to roll back to (first deploy?)."
-            echo "rolled_back=false" >> "$GITHUB_OUTPUT"
+            echo "⚠️  No prior deactivated deploy found — nothing to roll back to (first deploy?)."
+            echo "rollback_triggered=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if ! [[ "$prior_id" =~ ^dep-[a-z0-9]+$ ]]; then
@@ -191,13 +192,52 @@ jobs:
           fi
           echo "⏪ Rolling back ${SERVICE_ID} to ${prior_id} ..."
           ROLLBACK_PAYLOAD=$(jq -nc --arg id "$prior_id" '{deployId: $id}')
-          jq -rn --arg v "$RENDER_API_KEY" '"header = \"Authorization: Bearer " + ($v | gsub("[\r\n]"; "") | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"\nheader = \"Content-Type: application/json\""' \
+          ROLLBACK_RESP=$(jq -rn --arg v "$RENDER_API_KEY" '"header = \"Authorization: Bearer " + ($v | gsub("[\r\n]"; "") | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"\nheader = \"Content-Type: application/json\""' \
             | curl -sf -K - -X POST \
               "https://api.render.com/v1/services/${SERVICE_ID}/rollback" \
-              -d "$ROLLBACK_PAYLOAD"
-          echo "rolled_back=true" >> "$GITHUB_OUTPUT"
-          echo "prior_id=${prior_id}" >> "$GITHUB_OUTPUT"
-          echo "✅ Rollback triggered — ${prior_id}"
+              -d "$ROLLBACK_PAYLOAD")
+          ROLLBACK_DEPLOY_ID=$(printf '%s' "$ROLLBACK_RESP" | jq -r '.id // .deploy.id // empty')
+          if ! [[ "$ROLLBACK_DEPLOY_ID" =~ ^dep-[a-z0-9]+$ ]]; then
+            echo "::error::Render rollback API did not return a valid new deploy ID (got '${ROLLBACK_DEPLOY_ID}')."
+            exit 1
+          fi
+          {
+            echo "rollback_triggered=true"
+            echo "prior_id=${prior_id}"
+            echo "rollback_deploy_id=${ROLLBACK_DEPLOY_ID}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Triggered Render rollback deploy: ${ROLLBACK_DEPLOY_ID} (target: ${prior_id})"
+
+      - name: Wait for rolled-back Render deploy to go live
+        if: failure() && steps.rollback.outputs.rollback_deploy_id != ''
+        id: wait_rollback
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          SERVICE_ID: ${{ inputs.render-web-service-id }}
+          ROLLBACK_DEPLOY_ID: ${{ steps.rollback.outputs.rollback_deploy_id }}
+        run: |
+          set -euo pipefail
+          status=""
+          for i in $(seq 1 30); do
+            deploy=$(jq -rn --arg v "$RENDER_API_KEY" '"header = \"Authorization: Bearer " + ($v | gsub("[\r\n]"; "") | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\""' \
+              | curl -sf -K - "https://api.render.com/v1/services/${SERVICE_ID}/deploys/${ROLLBACK_DEPLOY_ID}")
+            status=$(printf '%s' "$deploy" | jq -r '.status // empty')
+            echo "Attempt $i: ${ROLLBACK_DEPLOY_ID} → ${status}"
+            case "$status" in
+              live)
+                echo "rollback_completed=true" >> "$GITHUB_OUTPUT"
+                echo "✅ Rollback complete — ${ROLLBACK_DEPLOY_ID} is live"
+                exit 0
+                ;;
+              build_failed|update_failed|canceled|deactivated)
+                echo "::error::Render rollback deploy ${ROLLBACK_DEPLOY_ID} reached terminal failure status '${status}'."
+                exit 1
+                ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Timed out waiting for Render rollback deploy ${ROLLBACK_DEPLOY_ID} to go live (last status: ${status:-none})."
+          exit 1
 
       - name: Emit Mission Control evidence
         if: always()
@@ -207,7 +247,9 @@ jobs:
           SERVICE_ID: ${{ inputs.render-web-service-id }}
           SHA: ${{ github.sha }}
           SMOKE_RESULT: ${{ steps.smoke.outcome }}
-          ROLLED_BACK: ${{ steps.rollback.outputs.rolled_back || 'false' }}
+          ROLLBACK_TRIGGERED: ${{ steps.rollback.outputs.rollback_triggered || 'false' }}
+          ROLLBACK_COMPLETED: ${{ steps.wait_rollback.outputs.rollback_completed || 'false' }}
+          ROLLBACK_DEPLOY_ID: ${{ steps.rollback.outputs.rollback_deploy_id }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: |
@@ -218,11 +260,15 @@ jobs:
             --arg environment "demo" \
             --arg sha "$SHA" \
             --arg result "$SMOKE_RESULT" \
-            --arg rollback_triggered "$ROLLED_BACK" \
+            --arg rollback_triggered "$ROLLBACK_TRIGGERED" \
+            --arg rollback_completed "$ROLLBACK_COMPLETED" \
+            --arg rollback_deploy_id "$ROLLBACK_DEPLOY_ID" \
             --arg run_id "$RUN_ID" \
             --arg run_url "$RUN_URL" \
             '{event: $event, service_id: $service_id, environment: $environment, sha: $sha,
-              result: $result, rollback_triggered: $rollback_triggered, run_id: $run_id, run_url: $run_url}' \
+              result: $result, rollback_triggered: $rollback_triggered,
+              rollback_completed: $rollback_completed, rollback_deploy_id: $rollback_deploy_id,
+              run_id: $run_id, run_url: $run_url}' \
             > /tmp/smoke-evidence.json
           echo "Evidence:"
           cat /tmp/smoke-evidence.json
