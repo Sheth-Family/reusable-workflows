@@ -189,7 +189,7 @@ jobs:
               print(f"::notice::No .sql files found in '{migrations_dir}' — skipping structural checks.")
               sys.exit(0)
 
-          ALLOW_MARKER = b"migration-check:allow-destructive"
+          ALLOW_MARKER = "migration-check:allow-destructive"
 
           DROP_LABELS = {
               enums.ObjectType.OBJECT_TABLE: "DROP TABLE",
@@ -207,24 +207,29 @@ jobs:
               enums.TransactionStmtKind.TRANS_STMT_ROLLBACK,
           }
 
-          def byte_line_starts(raw_bytes):
+          def char_line_starts(text):
               starts = [0]
               pos = 0
               while True:
-                  nl = raw_bytes.find(b"\n", pos)
+                  nl = text.find("\n", pos)
                   if nl == -1:
                       break
                   starts.append(nl + 1)
                   pos = nl + 1
               return starts
 
-          def offset_to_line(starts, byte_offset):
-              if byte_offset < 0:
+          def offset_to_line(starts, char_offset):
+              if char_offset < 0:
                   return 1
-              return bisect.bisect_right(starts, byte_offset)
+              return bisect.bisect_right(starts, char_offset)
 
           def scan_sql_metadata(sql_text):
               """Scan SQL once with PostgreSQL's lexer.
+
+              pglast 8.9 returns Python str character indices for Token.start,
+              Token.end, RawStmt.stmt_location, and RawStmt.stmt_len, so all
+              slicing and line lookup operates on `sql_text` characters rather
+              than UTF-8 bytes.
 
               Returns (non_comment_toks, allow_lines, code_lines) where:
               - non_comment_toks: list of (start, end, name) tuples
@@ -233,8 +238,7 @@ jobs:
               - code_lines: set of 1-based line numbers containing any
                 non-comment token
               """
-              raw = sql_text.encode("utf-8")
-              starts = byte_line_starts(raw)
+              starts = char_line_starts(sql_text)
               non_comment_toks = []
               allow_lines = set()
               code_lines = set()
@@ -244,10 +248,10 @@ jobs:
                   return non_comment_toks, allow_lines, code_lines
               for tok in tokens:
                   if tok.name in ("SQL_COMMENT", "C_COMMENT"):
-                      slice_bytes = raw[tok.start:tok.end + 1]
+                      slice_text = sql_text[tok.start:tok.end + 1]
                       idx = 0
                       while True:
-                          found = slice_bytes.find(ALLOW_MARKER, idx)
+                          found = slice_text.find(ALLOW_MARKER, idx)
                           if found == -1:
                               break
                           allow_lines.add(offset_to_line(starts, tok.start + found))
@@ -265,7 +269,7 @@ jobs:
               return allow_lines
 
           def statement_span_and_exempt(starts, start_off, end_off, non_comment_toks, allow_lines, code_lines):
-              """Map a RawStmt byte slice to its actual non-comment token line span
+              """Map a RawStmt character slice to its actual non-comment token line span
               and check whether a real allow-destructive comment applies to it.
 
               Accepts:
@@ -311,12 +315,11 @@ jobs:
                   except pglast.Error as exc:
                       errors.append(f"{path}:{outer_start}: SQL syntax error in SQL function body: {exc}")
                       return
-                  body_raw = body_str.encode("utf-8")
-                  body_starts = byte_line_starts(body_raw)
+                  body_starts = char_line_starts(body_str)
                   b_toks, b_allows, b_code_lines = scan_sql_metadata(body_str)
                   for brs in body_stmts:
                       b_start_off = max(0, brs.stmt_location or 0)
-                      b_end_off = b_start_off + brs.stmt_len if (brs.stmt_len or 0) > 0 else len(body_raw)
+                      b_end_off = b_start_off + brs.stmt_len if (brs.stmt_len or 0) > 0 else len(body_str)
                       _, _, inline_ok = statement_span_and_exempt(body_starts, b_start_off, b_end_off, b_toks, b_allows, b_code_lines)
                       check_ast_node(
                           brs.stmt,
@@ -533,14 +536,13 @@ jobs:
               if cached is None:
                   continue
               content, stmts = cached
-              raw_bytes = content.encode("utf-8")
-              starts = byte_line_starts(raw_bytes)
+              starts = char_line_starts(content)
               non_comment_toks, top_allow_lines, code_lines = scan_sql_metadata(content)
 
               for rs in stmts:
                   start_off = max(0, rs.stmt_location or 0)
-                  end_off = start_off + rs.stmt_len if (rs.stmt_len or 0) > 0 else len(raw_bytes)
-                  stmt_sql = raw_bytes[start_off:end_off].decode("utf-8", errors="replace")
+                  end_off = start_off + rs.stmt_len if (rs.stmt_len or 0) > 0 else len(content)
+                  stmt_sql = content[start_off:end_off]
                   start_line, end_line, inline_ok = statement_span_and_exempt(
                       starts, start_off, end_off, non_comment_toks, top_allow_lines, code_lines
                   )
