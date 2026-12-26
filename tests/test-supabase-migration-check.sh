@@ -613,6 +613,102 @@ echo "CREATE TABLE b (id int);" > "$R52/supabase/migrations/0001_second.sql"
 git -C "$R52" add . && git -C "$R52" commit -q -m "dup seq prefix"
 run_check "duplicate-4digit-prefix-blocked" "$R52" 1 "duplicate migration prefix"
 
+# 53. Leading multibyte UTF-8 comments before PL/pgSQL function pass (pglast char offsets)
+R53="${TMP_DIR}/r53"
+init_repo "$R53"
+cat > "$R53/supabase/migrations/20260102000000_utf8_plpgsql.sql" <<'SQL'
+-- §15 Executive Overview — café 🚀
+CREATE OR REPLACE FUNCTION public.utf8_fn()
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  -- — comment inside body
+  PERFORM 1;
+END;
+$$;
+SQL
+git -C "$R53" add . && git -C "$R53" commit -q -m "utf8 plpgsql"
+run_check "utf8-comment-before-plpgsql-passes" "$R53" 0 "passed."
+
+# 54. Multibyte UTF-8 comments before top-level DROP TABLE are caught at the exact line
+R54="${TMP_DIR}/r54"
+init_repo "$R54"
+cat > "$R54/supabase/migrations/20260102000000_utf8_drop.sql" <<'SQL'
+-- §12 Alerts — café 🚀
+-- — extra multibyte line
+DROP TABLE old_table;
+SQL
+git -C "$R54" add . && git -C "$R54" commit -q -m "utf8 drop"
+run_check "utf8-comment-before-drop-blocked" "$R54" 1 "20260102000000_utf8_drop.sql:3: destructive DDL detected (DROP TABLE)"
+
+# 55. Multibyte UTF-8 comments before allowlisted top-level DROP TABLE pass with warning
+R55="${TMP_DIR}/r55"
+init_repo "$R55"
+cat > "$R55/supabase/migrations/20260102000000_utf8_drop_allowed.sql" <<'SQL'
+-- §12 Alerts — café 🚀
+-- — extra multibyte line
+DROP TABLE old_table; -- migration-check:allow-destructive
+SQL
+git -C "$R55" add . && git -C "$R55" commit -q -m "utf8 drop allowed"
+run_check "utf8-comment-before-drop-inline-allowed" "$R55" 0 "::warning::"
+
+# 56. Multibyte UTF-8 comments inside SQL function body before DROP TABLE are caught
+R56="${TMP_DIR}/r56"
+init_repo "$R56"
+cat > "$R56/supabase/migrations/20260102000000_utf8_sql_body_drop.sql" <<'SQL'
+-- §10 Audit — café 🚀
+CREATE FUNCTION public.drop_via_sql() RETURNS void LANGUAGE sql AS $$
+  -- — comment inside sql body
+  DROP TABLE old_table;
+$$;
+SQL
+git -C "$R56" add . && git -C "$R56" commit -q -m "utf8 sql body drop"
+run_check "utf8-comment-in-sql-function-body-blocked" "$R56" 1 "destructive DDL detected (DROP TABLE)"
+
+# 57. Multibyte UTF-8 comments inside SQL function body with inline allow marker pass with warning
+R57="${TMP_DIR}/r57"
+init_repo "$R57"
+cat > "$R57/supabase/migrations/20260102000000_utf8_sql_body_allowed.sql" <<'SQL'
+-- §10 Audit — café 🚀
+CREATE FUNCTION public.drop_via_sql() RETURNS void LANGUAGE sql AS $$
+  -- — comment inside sql body
+  DROP TABLE old_table; -- migration-check:allow-destructive
+$$;
+SQL
+git -C "$R57" add . && git -C "$R57" commit -q -m "utf8 sql body allowed"
+run_check "utf8-comment-in-sql-function-body-inline-allowed" "$R57" 0 "::warning::"
+
+# 58. Multibyte UTF-8 comments inside PL/pgSQL function body before DROP TABLE are caught
+R58="${TMP_DIR}/r58"
+init_repo "$R58"
+cat > "$R58/supabase/migrations/20260102000000_utf8_plpgsql_body_drop.sql" <<'SQL'
+-- §23 Scans — café 🚀
+CREATE FUNCTION public.drop_via_plpgsql() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  -- — comment inside plpgsql body
+  DROP TABLE old_table;
+END;
+$$;
+SQL
+git -C "$R58" add . && git -C "$R58" commit -q -m "utf8 plpgsql body drop"
+run_check "utf8-comment-in-plpgsql-body-blocked" "$R58" 1 "destructive DDL detected (DROP TABLE)"
+
+# 59. Multibyte UTF-8 comments inside PL/pgSQL body with inline allow marker pass with warning
+R59="${TMP_DIR}/r59"
+init_repo "$R59"
+cat > "$R59/supabase/migrations/20260102000000_utf8_plpgsql_body_allowed.sql" <<'SQL'
+-- §23 Scans — café 🚀
+CREATE FUNCTION public.drop_via_plpgsql() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  -- — comment inside plpgsql body
+  DROP TABLE old_table; -- migration-check:allow-destructive
+END;
+$$;
+SQL
+git -C "$R59" add . && git -C "$R59" commit -q -m "utf8 plpgsql body allowed"
+run_check "utf8-comment-in-plpgsql-body-inline-allowed" "$R59" 0 "::warning::"
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 if [ "$FAIL" -ne 0 ]; then
