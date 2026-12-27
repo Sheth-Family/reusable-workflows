@@ -684,15 +684,39 @@ jobs:
           if ! gcloud resource-manager tags bindings create \
             --tag-value=143642315492/allUsersIngress/True \
             --parent="//run.googleapis.com/projects/${PROJECT_ID}/locations/${REGION}/services/${SERVICE}" \
-            --location="$REGION" --quiet 2>err.log; then
-            grep -q ALREADY_EXISTS err.log || { cat err.log; exit 1; }
+            --location="$REGION" --quiet 2>/tmp/tag-err.log; then
+            grep -q ALREADY_EXISTS /tmp/tag-err.log || { cat /tmp/tag-err.log >&2; exit 1; }
           fi
           # Now permitted by the org's conditional DRS exemption, since
           # the service above is tagged AND ingress-restricted — a plain
           # --allow-unauthenticated on the earlier deploy step would have
           # run before the tag existed and silently no-op'd.
-          gcloud run services add-iam-policy-binding "$SERVICE" \
-            --region="$REGION" --member=allUsers --role=roles/run.invoker --quiet
+          # Tag bindings can take a few seconds to propagate to the org
+          # policy evaluator, causing a transient FAILED_PRECONDITION on
+          # the first deploy of a service. Retry only on propagation-lag
+          # errors so genuine PERMISSION_DENIED/NOT_FOUND fail immediately.
+          MAX_ATTEMPTS=6
+          BOUND=false
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            if gcloud run services add-iam-policy-binding "$SERVICE" \
+              --region="$REGION" --member=allUsers --role=roles/run.invoker --quiet 2>/tmp/iam-err.log; then
+              BOUND=true
+              break
+            fi
+            cat /tmp/iam-err.log >&2
+            if grep -iEq 'FAILED_PRECONDITION|constraints/iam\.allowedPolicyMemberDomains|organization policy' /tmp/iam-err.log; then
+              if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+                echo "::notice::Tag binding may still be propagating (attempt ${attempt}/${MAX_ATTEMPTS}); retrying in 10s..."
+                sleep 10
+              fi
+            else
+              exit 1
+            fi
+          done
+          if [ "$BOUND" != "true" ]; then
+            echo "::error::Failed to bind allUsers roles/run.invoker after ${MAX_ATTEMPTS} attempts."
+            exit 1
+          fi
 
       - name: Deploy scan job
         id: deploy_scan_job
